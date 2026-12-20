@@ -708,7 +708,28 @@ static void http_start(void) {
     }
     listen(g_srv, 4);
     fcntl(g_srv, F_SETFL, fcntl(g_srv, F_GETFL, 0) | O_NONBLOCK);
-    L("menu web en http://<IP-de-la-PS5>:%d", WEB_PORT);
+
+    // Averiguar la IP de la consola para no tener que adivinarla. Un socket UDP
+    // "conectado" no manda ni un paquete: solo fija la ruta de salida.
+    char ip[32] = "<IP-de-la-PS5>";
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u >= 0) {
+        struct sockaddr_in r;
+        memset(&r, 0, sizeof r);
+        r.sin_family = AF_INET;
+        r.sin_port   = htons(53);
+        r.sin_addr.s_addr = htonl(0x08080808);
+        struct sockaddr_in me;
+        socklen_t ml = sizeof me;
+        if (connect(u, (struct sockaddr *)&r, sizeof r) == 0 &&
+            getsockname(u, (struct sockaddr *)&me, &ml) == 0) {
+            uint32_t h = ntohl(me.sin_addr.s_addr);
+            snprintf(ip, sizeof ip, "%u.%u.%u.%u",
+                     (h >> 24) & 0xFF, (h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF);
+        }
+        close(u);
+    }
+    L("menu web en http://%s:%d", ip, WEB_PORT);
 }
 
 static void send_all(int c, const char *b, size_t n) {
@@ -758,6 +779,16 @@ static void http_poll(void) {
     if (g_srv < 0) return;
     int c = accept(g_srv, NULL, NULL);
     if (c < 0) return;
+
+    // En FreeBSD (y la PS5 lo es) el socket aceptado HEREDA O_NONBLOCK del
+    // socket de escucha. Como recv() se llama microsegundos despues del accept,
+    // la peticion del cliente todavia no llego, recv() devuelve EAGAIN al
+    // instante y se cerraba la conexion SIN CONTESTAR. Y SO_RCVTIMEO no aplica
+    // a un socket no bloqueante, asi que los 120 ms de abajo no servian de nada.
+    // Sintoma: "Empty reply from server" casi siempre, y el menu que a veces
+    // responde y a veces no. Hay que volverlo bloqueante a mano.
+    int fl = fcntl(c, F_GETFL, 0);
+    if (fl >= 0) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
 
     // Acotar cuanto puede frenar al audio una peticion
     struct timeval tv = { 0, 120000 };          // 120 ms
