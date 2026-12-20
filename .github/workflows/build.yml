@@ -1,6 +1,6 @@
-name: Build radio-diag.elf
+name: Build payloads
 
-# Compila el payload de diagnostico y lo deja como artefacto descargable.
+# Compila radio-diag.elf y radio-surround.elf y los deja como artefacto.
 # Basado en el CI oficial de ps5-payload-dev/elfldr.
 
 on:
@@ -10,7 +10,7 @@ on:
   pull_request:
     paths-ignore:
       - "**/*.md"
-  workflow_dispatch:        # permite dispararlo a mano desde la pestania Actions
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -18,51 +18,77 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Fijado a propósito: ubuntu-latest puede pasar a una imagen sin clang-18
+    # en los repos, y el SDK lo necesita.
+    runs-on: ubuntu-24.04
 
     steps:
+      - name: Datos del runner
+        run: |
+          . /etc/os-release && echo "distro: $PRETTY_NAME"
+          echo "arch: $(uname -m)"
+          apt-cache policy clang-18 lld-18 | head -20 || true
+
       - name: Checkout del SDK
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ps5-payload-dev/sdk
           path: sdk
 
+      # El README del SDK pide bash, clang-18, lld-18 y wget.
+      - name: Instalar dependencias
+        run: |
+          sudo apt update
+          sudo apt install -y bash clang-18 lld-18 wget xxd
+          echo "--- versiones ---"
+          clang-18 --version | head -2
+          ld.lld-18 --version | head -1
+
       - name: Instalar el SDK
         working-directory: sdk
         run: |
-          sudo apt update
-          sudo apt install -y clang-18 lld-18
+          set -x
           make DESTDIR=${{ runner.tool_cache }}/ps5-payload-sdk clean install
-          echo PS5_PAYLOAD_SDK=${{ runner.tool_cache }}/ps5-payload-sdk >> $GITHUB_ENV
+          echo "PS5_PAYLOAD_SDK=${{ runner.tool_cache }}/ps5-payload-sdk" >> $GITHUB_ENV
 
-      # Si el build falla por el include del Makefile, esto muestra que quedo
-      # realmente instalado en toolchain/ y ahorra un ciclo de prueba y error.
-      - name: Verificar el toolchain
+      # Corre pase lo que pase: si el SDK fallo, esto muestra que quedo instalado.
+      - name: Inspeccionar el SDK instalado
+        if: always()
         run: |
-          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK"
-          ls -la "$PS5_PAYLOAD_SDK/toolchain/" || echo "!! no existe toolchain/"
-          test -f "$PS5_PAYLOAD_SDK/toolchain/prospero.mk" \
-            && echo "OK: prospero.mk presente" \
-            || echo "!! falta prospero.mk (el Makefile lo incluye)"
+          SDK=${{ runner.tool_cache }}/ps5-payload-sdk
+          echo "== $SDK =="
+          ls -la "$SDK" 2>&1 || echo "no existe"
+          echo "== toolchain/ =="
+          ls -la "$SDK/toolchain/" 2>&1 || echo "no existe"
+          echo "== bin/ =="
+          ls -la "$SDK/bin/" 2>&1 | head -30 || echo "no existe"
+          echo "== prospero.mk =="
+          test -f "$SDK/toolchain/prospero.mk" && echo PRESENTE || echo AUSENTE
 
-      - name: Checkout del payload
-        uses: actions/checkout@v4
+      # Antes de compilar lo nuestro, probar un sample oficial. Si el sample
+      # tampoco compila, el problema es del SDK y no de nuestro codigo.
+      - name: Compilar un sample oficial (control)
+        run: |
+          make -C sdk/samples/hello_world clean all
+          ls -la sdk/samples/hello_world/*.elf
+
+      - name: Checkout del proyecto
+        uses: actions/checkout@v5
         with:
           path: repo
 
-      - name: Compilar el diagnostico
-        working-directory: repo/payload
-        run: make clean all
+      - name: Compilar radio-diag
+        run: make -C repo/payload clean all
 
-      - name: Compilar el mod surround
-        working-directory: repo/mod
-        run: make clean all
+      - name: Compilar radio-surround
+        run: make -C repo/mod clean all
 
       - name: Subir los .elf
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: payloads
           path: |
             repo/payload/radio-diag.elf
             repo/mod/radio-surround.elf
-          if-no-files-found: error
+          if-no-files-found: warn
