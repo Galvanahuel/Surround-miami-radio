@@ -56,6 +56,53 @@ de posicionamiento 3D que viene después colapsa lo que escribas. La doc de radi
 que "el mixer del juego hace la colocación 3D, el ducking y la pausa", así que el
 espacializador está río abajo del punto donde escribimos. Ese es el riesgo real.
 
+## MEDICION EN CONSOLA (20/12/2026) — resultado definitivo
+
+Corrido con radio-diag sobre la consola real, manejando varios minutos y cambiando
+de emisora. Build verificado: `vtable[0]` apunta a `GenerateFrame`, base `0x400000`.
+
+| Dato | Valor medido |
+|---|---|
+| Observaciones de wave player de radio (estacion real) | 127 |
+| Emisoras distintas capturadas | 6 (154, 14, 16, 18, 31, 33) |
+| **Canales (`+0x78`) en esas 127 observaciones** | **2 en el 100%** |
+| Indice de canal maximo en todo el log | 1 (o sea, 2 canales) |
+| Observaciones con audio estereo vivo en ch0 y ch1 | 63 |
+
+### La radio es estereo duro
+
+**No hay un solo caso con mas de 2 canales.** El motor le asigna exactamente 2 slots
+del pool por wave player de radio, normalmente consecutivos (ej. `ch0=741 ch1=742`).
+
+### La medicion es confiable
+
+63 observaciones leyeron audio real: `nozero=256/256` en ambos canales, con picos
+entre 0.43 y 0.84 y **ligeramente distintos entre L y R** (0.721 vs 0.733, 0.836 vs
+0.771). Esa descorrelacion es musica estereo genuina, lo que confirma que estabamos
+leyendo float32 de verdad del mixer. Los picos absurdos (~2.4e38) que aparecen en el
+log vienen de slots libres o reciclados, no de instancias vivas.
+
+### Consecuencia: la ruta A queda descartada
+
+La esperanza de que `n` ya fuera > 2 no se cumplio. Para meter 5.1 por el mixer habria
+que hacer que el wave player **reserve 6 slots en vez de 2**, es decir cambiar el
+comportamiento de asignacion del motor, no solo el codigo de mezcla. Es cirugia
+profunda y con alto riesgo de cuelgue, para un resultado que ademas el espacializador
+de abajo puede volver a colapsar.
+
+**La ruta B (puerto de audio propio) pasa a ser el camino.**
+
+### Hallazgos incidentales
+
+- Los objetos **se reciclan**: una misma direccion cambia de contenido entre muestras.
+  La estacion `65535` (0xffff) marca un wave player libre o inactivo.
+- Los objetos con `n=1` y estacion `0xffff` son otros sonidos del juego, no la radio.
+- `POOL_STRIDE 0x400` y la tabla de indices en `+0x8` quedan **confirmados**: las
+  direcciones calculadas (`pool + idx*0x400`) leen audio valido.
+- `radiomgr [0xe0ec6c0]` dio **0** y `tick [engine+0x1548]` dio **0**. Esos dos offsets
+  no sirven tal como los anote, o apuntan a otra cosa en este build. No son necesarios
+  para la ruta B, pero no hay que confiar en ellos.
+
 ## Dos rutas posibles
 
 ### Ruta A — ensanchar el camino interno (barata, resultado incierto)
