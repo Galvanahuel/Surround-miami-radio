@@ -23,7 +23,7 @@ CFLAGS  := -Wall -g -O2
 all: $(ELF)
 
 $(ELF): main.c http.h
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -o $@ $<
 
 clean:
 	rm -f $(ELF)
