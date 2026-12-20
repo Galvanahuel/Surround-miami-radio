@@ -3,21 +3,33 @@
 Saca audio por los **8 canales** del puerto de audio de la PS5, para que la música te
 rodee en vez de salir solo por los frontales.
 
-Un solo `.elf` con **tres modos**, elegidos en `/data/radio-surround/surround.txt`.
-El payload crea ese archivo con valores por defecto la primera vez que corre.
+Un solo `.elf` con **menú web**: entrá desde el navegador del celular o la PC a
+**`http://IP-DE-TU-PS5:8080`** y cambiá modo, ganancias y orden de canales **en vivo**,
+sin recompilar ni editar archivos a mano.
 
-## Por qué un solo binario
+## Por qué un menú web y no un overlay en el juego
 
-La sonda y el mod comparten casi todo: abrir el puerto de 8 canales y el mapa de
-canales. Hacerlos juntos significa **un solo build y un solo archivo en el USB**, y que
-corregir el orden de canales sea editar un `.txt` en vez de recompilar.
+Un overlay con combinación de botones exige inyectar código en el proceso del juego y
+renderizar encima: es justo lo que evitamos para mantener riesgo cero sobre tus
+partidas. Un ejecutable en el menú de la consola necesita empaquetar un fPKG, que es
+otro trabajo entero, y PLDMGR ya te hace de lanzador.
+
+El menú web es lo que usan dos de los tres trainers de GTA VI que analicé. No toca el
+juego, se ve bien en el celular, y permite editar todo mientras suena.
+
+El payload sirve la página desde su propio bucle de audio: entre bloque y bloque atiende
+una petición. A 256 frames / 48 kHz eso son ~187 vueltas por segundo, de sobra para la
+interfaz y sin necesidad de hilos.
 
 ## Los tres modos
 
-### `mode=probe` — empezá por acá
+### Sonda — empezá por acá
 
-Emite un tono de 440 Hz por **un canal a la vez**, 1,5 s cada uno, y anuncia en el log
-qué índice está sonando. Vos escuchás y anotás de qué parlante salió cada uno.
+En el menú, la sección **Identificar parlantes** te da **un botón por canal**. Tocás
+`Canal 3`, suena un tono por el canal físico 3, escuchás de qué parlante salió, y lo
+asignás en **Orden de canales**. Tocás de nuevo y el tono se corta.
+
+Es mejor que una secuencia fija: vas y volvés sobre el canal que quieras, a tu ritmo.
 
 No necesita el juego corriendo. Es el modo más seguro y además verifica **la suposición
 más grande de todo el proyecto**: que un payload pueda sacar audio por los parlantes.
@@ -44,11 +56,15 @@ próximo escalón del proyecto.
 ## Pasos
 
 1. Copiá `radio-surround.elf` al USB, en la carpeta de payloads de PLDMGR.
-2. Cargalo con PLDMGR. Arranca en `mode=probe` por defecto.
-3. Escuchá los 8 tonos y anotá el orden. **Pasame esa lista.**
-4. Con eso corrijo el `map=` y ya podés usar `wav` o `game`.
+2. Cargalo con PLDMGR. El log te dice la IP y el puerto del menú.
+3. Abrí `http://IP-DE-TU-PS5:8080` en el celular.
+4. Identificá los 8 canales con los botones, asigná el orden, y tocá
+   **Guardar en surround.txt** para que quede fijo entre reinicios.
+5. Cambiá a **WAV propios** o **Radio del juego** y ajustá la mezcla a oído.
 
 ## El archivo de configuración
+
+Se sigue usando como estado inicial y lo escribe el botón Guardar del menú.
 
 ```
 mode=probe

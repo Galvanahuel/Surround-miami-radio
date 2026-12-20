@@ -6,3 +6,7 @@
 diag.log
 wp_dump.bin
 logs/
+
+# artefactos de los tests del menu web
+mod/tests/page.html
+mod/tests/page.js
