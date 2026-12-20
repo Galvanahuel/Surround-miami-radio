@@ -1,0 +1,62 @@
+name: Build radio-diag.elf
+
+# Compila el payload de diagnostico y lo deja como artefacto descargable.
+# Basado en el CI oficial de ps5-payload-dev/elfldr.
+
+on:
+  push:
+    paths-ignore:
+      - "**/*.md"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:        # permite dispararlo a mano desde la pestania Actions
+
+concurrency:
+  group: ${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout del SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/sdk
+          path: sdk
+
+      - name: Instalar el SDK
+        working-directory: sdk
+        run: |
+          sudo apt update
+          sudo apt install -y clang-18 lld-18
+          make DESTDIR=${{ runner.tool_cache }}/ps5-payload-sdk clean install
+          echo PS5_PAYLOAD_SDK=${{ runner.tool_cache }}/ps5-payload-sdk >> $GITHUB_ENV
+
+      # Si el build falla por el include del Makefile, esto muestra que quedo
+      # realmente instalado en toolchain/ y ahorra un ciclo de prueba y error.
+      - name: Verificar el toolchain
+        run: |
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK"
+          ls -la "$PS5_PAYLOAD_SDK/toolchain/" || echo "!! no existe toolchain/"
+          test -f "$PS5_PAYLOAD_SDK/toolchain/prospero.mk" \
+            && echo "OK: prospero.mk presente" \
+            || echo "!! falta prospero.mk (el Makefile lo incluye)"
+
+      - name: Checkout del payload
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Compilar
+        working-directory: repo/payload
+        run: make clean all
+
+      - name: Subir el .elf
+        uses: actions/upload-artifact@v4
+        with:
+          name: radio-diag-elf
+          path: repo/payload/radio-diag.elf
+          if-no-files-found: error

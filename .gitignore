@@ -1,0 +1,8 @@
+# artefactos de compilacion
+*.elf
+*.o
+
+# salida del diagnostico traida de la consola
+diag.log
+wp_dump.bin
+logs/
