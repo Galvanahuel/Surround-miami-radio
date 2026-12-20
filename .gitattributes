@@ -1,0 +1,13 @@
+# El runner de CI es Linux: estos archivos DEBEN ir con LF.
+# Un Makefile con CRLF hace fallar a make con errores de $'\r'.
+* text=auto eol=lf
+Makefile text eol=lf
+*.mk      text eol=lf
+*.yml     text eol=lf
+*.c       text eol=lf
+*.h       text eol=lf
+*.sh      text eol=lf
+
+# binarios que traigamos de la consola
+*.elf binary
+*.bin binary
