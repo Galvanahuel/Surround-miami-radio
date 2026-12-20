@@ -834,11 +834,14 @@ int main(void) {
     // El log se abre ANTES del lock y en modo append: si no arrancamos porque
     // habia otra instancia, eso tiene que quedar escrito. Antes se salia sin
     // dejar una sola linea y parecia que el payload no se habia cargado.
-    g_log = fopen(LOG_, "a");
+    struct stat lst;
+    const char *lmode = (stat(LOG_, &lst) == 0 && lst.st_size > (1 << 20)) ? "w" : "a";
+    g_log = fopen(LOG_, lmode);
     if (!g_log) return 1;
 
-    L("");
+    L("%s", "");
     L("=== radio-surround === (build %s)", RS_BUILD);
+    if (lmode[0] == 'w') L("(el log anterior pasaba 1 MiB: lo empiezo de cero)");
 
     if (!take_lock()) {
         L("ya hay otra instancia viva: el puerto %d esta ocupado.", LOCK_PORT);
