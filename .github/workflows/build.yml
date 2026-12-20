@@ -50,13 +50,19 @@ jobs:
         with:
           path: repo
 
-      - name: Compilar
+      - name: Compilar el diagnostico
         working-directory: repo/payload
         run: make clean all
 
-      - name: Subir el .elf
+      - name: Compilar el mod surround
+        working-directory: repo/mod
+        run: make clean all
+
+      - name: Subir los .elf
         uses: actions/upload-artifact@v4
         with:
-          name: radio-diag-elf
-          path: repo/payload/radio-diag.elf
+          name: payloads
+          path: |
+            repo/payload/radio-diag.elf
+            repo/mod/radio-surround.elf
           if-no-files-found: error

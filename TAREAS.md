@@ -15,10 +15,12 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Forkear radio305-ps5 como base (GPL-3.0, es el codigo mas limpio y documentado)
 - [ ] Verificar la version exacta del juego instalado (debe ser 01.002.001)
 - [ ] Bloquear la actualizacion del juego y del firmware antes de empezar
-- [ ] Escribir payload sonda: abrir puerto 8ch y emitir un tono por canal, uno a la vez
+- [ ] Correr radio-surround en mode=probe y anotar el orden de los 8 tonos
 - [ ] Mapear que parlante fisico corresponde a cada indice del puerto de 8
-- [ ] Implementar el upmix de estereo a 5.1 (mid al centro, side a traseros)
-- [ ] Silenciar la radio propia del juego para que no suene duplicada
+- [ ] Fijar el map= de canales con lo escuchado en la sonda
+- [ ] Probar mode=wav y ajustar g_rear_mid y rear_ms a oido
+- [ ] Evaluar si mode=game suena usable o si hace falta el hook in-game
+- [ ] Si hace falta: implementar el hook de vtable para leer sin cortes
 - [ ] Reimplementar ducking y pausa leyendo estado del juego
 
 ## Completadas
