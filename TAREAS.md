@@ -22,5 +22,12 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Evaluar si mode=game suena usable o si hace falta el hook in-game
 - [ ] Si hace falta: implementar el hook de vtable para leer sin cortes
 - [ ] Reimplementar ducking y pausa leyendo estado del juego
+- [ ] Leer el bloque de estado del menu web y anotar puerto, canales y bloques enviados
+- [ ] Probar la sonda con el juego CERRADO, para aislar si la consola silencia el proceso de fondo
+- [ ] Verificar en Ajustes que la salida sea HDMI, Linear PCM y 5.1 o 7.1
+- [ ] Mandar /data/radio-surround/surround.log (no radio-diag.log, que es del diagnostico viejo)
+- [ ] Si el payload suelto no puede sacar audio, abrir el puerto desde SceShellUI como hace VI-Patch
+- [ ] Apagar la consola del todo antes de probar el build nuevo: la instancia vieja sigue viva
+- [ ] Verificar en el menu que el campo build coincida con el .elf recien cargado
 
 ## Completadas

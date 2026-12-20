@@ -64,7 +64,11 @@ static const char RS_PAGE[] =
 "<fieldset><legend>Mezcla</legend><div id=sliders></div></fieldset>"
 
 "<fieldset><legend>Estado</legend><div id=st>cargando...</div>"
-"<div style=margin-top:12px><button onclick=save()>Guardar en surround.txt</button></div>"
+"<div style=\"margin-top:12px;display:flex;gap:8px;flex-wrap:wrap\">"
+"<button onclick=save()>Guardar en surround.txt</button>"
+"<button id=q onclick=quit()>Cerrar el mod</button></div>"
+"<p class=sub style=\"margin:10px 0 0\">Cerra el mod antes de cargar una version "
+"nueva: suspender la consola o sacar el USB no lo mata.</p>"
 "</fieldset>"
 
 "<script>"
@@ -79,6 +83,9 @@ static const char RS_PAGE[] =
 "function api(p){return fetch(p).then(function(r){return r.json()}).catch(function(){return null})}"
 "function setMode(m){api('/api/set?mode='+m).then(refresh)}"
 "function save(){api('/api/save').then(function(){flash('Guardado en surround.txt')})}"
+"function quit(){if(!confirm('Cerrar el mod? Se corta el audio y el menu deja de responder.'))return;"
+"api('/api/quit');flash('Cerrado. Ya podes cargar otro .elf.');"
+"setTimeout(function(){document.getElementById('st').textContent='el mod se cerro.'},600)}"
 "function flash(t){var w=document.getElementById('w');w.textContent=t;"
 "w.style.display='block';setTimeout(function(){w.style.display='none'},2500)}"
 
@@ -120,10 +127,15 @@ static const char RS_PAGE[] =
 "var v=document.getElementById('v_'+x[0]);"
 "if(r&&document.activeElement!==r){r.value=s[x[0]];v.textContent=s[x[0]]}});"
 "document.getElementById('st').textContent="
+"'build: '+s.build+'\\n'+"
 "'puerto de audio: '+s.port+'  ('+s.nch+' canales)\\n'+"
 "'bloques enviados: '+s.blocks+'\\n'+"
 "'fuente: '+s.src+'\\n'+"
-"'pico L/R: '+s.peak_l+' / '+s.peak_r})}"
+"'pico L/R: '+s.peak_l+' / '+s.peak_r+'\\n'+"
+"'abrir: '+rc(s.open_rc)+'   volumen: '+rc(s.vol_rc)+'   HDMI 6ch: '+rc(s.cfg_rc)+'\\n'+"
+"'salida: '+rc(s.out_rc)+'   bloques fallados: '+s.out_err})}"
+
+"function rc(v){if(v===2147483647)return'no intentado';if(v<0)return'ERROR '+(v>>>0).toString(16);return'ok ('+v+')'}"
 
 "buildCh();buildMap();buildSliders();refresh();setInterval(refresh,700);"
 "</script></body></html>";

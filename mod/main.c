@@ -58,6 +58,10 @@
 #define LOCK_PORT  47994
 #define WEB_PORT   8080
 
+// Sello de compilacion. Sirve para saber si el menu que tenes abierto lo sirve
+// el .elf que acabas de cargar o una instancia vieja que quedo viva.
+#define RS_BUILD   __DATE__ " " __TIME__
+
 // RVAs del build 01.002.001, confirmados por la medicion del 20/12/2026.
 #define RVA_WP_VTABLE   0xA395598u
 #define RVA_MIXER       0xDD42B98u
@@ -113,7 +117,18 @@ static int (*ao_init)(void);
 static int (*ao_open)(int, int, int, uint32_t, uint32_t, uint32_t);
 static int (*ao_output)(int, const void *);
 static int (*ao_close)(int);
+static int (*ao_setvol)(int, int, const int *);
+static int (*ao_cfgout)(int, int, int, int, int);
 static int   g_port = -1;
+
+// Diagnostico de la salida: sin esto, un fallo de sceAudioOut es silencioso
+// y no hay forma de distinguirlo de "el puerto anda pero no se oye".
+#define RC_NOINTENTADO 0x7FFFFFFF    // no puede ser ni handle ni error
+static int      g_open_rc  = RC_NOINTENTADO;   // rc del intento de 8 canales
+static int      g_vol_rc   = RC_NOINTENTADO;
+static int      g_cfg_rc   = RC_NOINTENTADO;
+static int      g_out_rc   = RC_NOINTENTADO;   // rc del ultimo sceAudioOutOutput
+static unsigned long g_out_err;                // bloques que fallaron
 
 static float    g_dl_mid[MAXDELAY], g_dl_side[MAXDELAY];
 static unsigned g_dl_w;
@@ -162,9 +177,16 @@ static double clampd(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static int lock_instance(void) {
+// Devuelve 1 si tomamos el lock, 0 si ya hay otra instancia viva.
+// Quitar el USB no mata el proceso: el .elf ya esta en memoria. Suspender la
+// consola tampoco. Asi que una instancia vieja sobrevive y se queda con el
+// puerto de audio Y con el menu web, y la nueva no llega ni a arrancar.
+static int g_lock = -1;
+
+static int take_lock(void) {
+    if (g_lock >= 0) return 1;
     int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 1;
+    if (s < 0) return 1;                       // sin socket no podemos arbitrar
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -172,7 +194,35 @@ static int lock_instance(void) {
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return 0; }
     listen(s, 1);
+    g_lock = s;                                // queda abierto a proposito
     return 1;
+}
+
+// Le pide por HTTP a la instancia vieja que se cierre sola.
+static int ask_old_to_quit(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 0;
+    struct timeval tv = { 2, 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port   = htons(WEB_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return 0; }
+
+    static const char req[] =
+        "GET /api/quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if (send(s, req, sizeof req - 1, 0) <= 0) { close(s); return 0; }
+
+    char buf[256];
+    ssize_t n = recv(s, buf, sizeof buf - 1, 0);
+    close(s);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return strstr(buf, "\"quit\"") != NULL;   // un build viejo no conoce /api/quit
 }
 
 static void find_usb(void) {
@@ -208,23 +258,55 @@ static int audio_open(void) {
     ao_open   = (int (*)(int,int,int,uint32_t,uint32_t,uint32_t))dlsym(h, "sceAudioOutOpen");
     ao_output = (int (*)(int, const void *))dlsym(h, "sceAudioOutOutput");
     ao_close  = (int (*)(int))dlsym(h, "sceAudioOutClose");
+    ao_setvol = (int (*)(int, int, const int *))dlsym(h, "sceAudioOutSetVolume");
+    ao_cfgout = (int (*)(int,int,int,int,int))dlsym(h, "sceAudioOutExConfigureOutput");
     if (!ao_open || !ao_output) { L("!! no se resolvieron sceAudioOutOpen/Output"); return 0; }
-    if (ao_init) ao_init();
+
+    L("simbolos: Init=%s SetVolume=%s ExConfigureOutput=%s",
+      ao_init ? "si" : "NO", ao_setvol ? "si" : "NO", ao_cfgout ? "si" : "NO");
+
+    if (ao_init) {
+        int rc = ao_init();
+        L("sceAudioOutInit -> %d (%#x)", rc, (unsigned)rc);
+    }
 
     // param 2 = S16 de 8 canales, segun PS5-Audio-Passthrough-Research.
-    g_port = ao_open(0xFF, 0, 0, GRAIN, RATE, 2);
-    if (g_port >= 0) {
+    g_open_rc = ao_open(0xFF, 0, 0, GRAIN, RATE, 2);
+    if (g_open_rc >= 0) {
+        g_port = g_open_rc;
         g_nch_real = 8;
         L("puerto abierto: handle=%d, 8 canales, %u Hz, grain %u", g_port, RATE, GRAIN);
-        return 1;
+    } else {
+        L("!! sceAudioOutOpen(8ch) fallo: %#x. Pruebo estereo...", (unsigned)g_open_rc);
+        int rc2 = ao_open(0xFF, 0, 0, GRAIN, RATE, 1);
+        if (rc2 < 0) {
+            L("!! tambien fallo en estereo: %#x", (unsigned)rc2);
+            return 0;
+        }
+        g_port = rc2;
+        g_nch_real = 2;
+        L("   abrio en ESTEREO. No hay puerto de 8 canales por esta via.");
     }
-    L("!! sceAudioOutOpen(8ch) fallo: %#x. Pruebo estereo...", (unsigned)g_port);
 
-    g_port = ao_open(0xFF, 0, 0, GRAIN, RATE, 1);
-    if (g_port < 0) { L("!! tambien fallo en estereo: %#x", (unsigned)g_port); return 0; }
-    g_nch_real = 2;
-    L("   abrio en ESTEREO. No hay puerto de 8 canales por esta via.");
-    return 2;
+    // Un puerto recien abierto puede quedar en volumen 0: sin esto hay silencio
+    // aunque sceAudioOutOutput devuelva exito.
+    if (ao_setvol) {
+        int vol[NCH];
+        for (unsigned i = 0; i < NCH; i++) vol[i] = 32768;   // SCE_AUDIO_VOLUME_0dB
+        int flag = (g_nch_real == 2) ? 0x3 : 0xFF;           // un bit por canal
+        g_vol_rc = ao_setvol(g_port, flag, vol);
+        L("sceAudioOutSetVolume(flag=%#x, 0dB) -> %d (%#x)", flag, g_vol_rc, (unsigned)g_vol_rc);
+    } else {
+        L("!! sin sceAudioOutSetVolume: si el puerto abre en volumen 0, no se oye nada");
+    }
+
+    // Pasa el HDMI a LPCM multicanal. Va DESPUES de abrir el puerto.
+    if (g_nch_real == 8 && ao_cfgout) {
+        g_cfg_rc = ao_cfgout(0, 0, 6, 1, 0);
+        L("sceAudioOutExConfigureOutput(0,0,6,1,0) -> %d (%#x)", g_cfg_rc, (unsigned)g_cfg_rc);
+    }
+
+    return g_nch_real == 8 ? 1 : 2;
 }
 
 // --------------------------------------------------------------------- upmix
@@ -281,6 +363,24 @@ static void fill_silence(int16_t *out) {
 static void fill_tone(int16_t *out) {
     int c = g_tone_ch;
     if (c < 0 || c >= (int)NCH) { fill_silence(out); snprintf(g_src, sizeof g_src, "sonda en pausa"); return; }
+
+    // Con el puerto en estereo, la compactacion de abajo solo mira los fisicos
+    // 0 y 1: un tono en el canal 4 se perderia y pareceria que no anda nada.
+    if (g_nch_real == 2) {
+        double st = 2.0 * M_PI * (double)g_tone_hz / (double)RATE;
+        for (unsigned i = 0; i < GRAIN; i++) {
+            int16_t v = (int16_t)(rs_sin(g_tone_ph) * 0.35 * 32767.0);
+            g_tone_ph += st;
+            if (g_tone_ph > 2.0 * M_PI) g_tone_ph -= 2.0 * M_PI;
+            int16_t *f = out + (size_t)i * NCH;
+            for (unsigned k = 0; k < NCH; k++) f[k] = 0;
+            f[g_map[FL] >= 0 ? g_map[FL] : 0] = v;
+            f[g_map[FR] >= 0 ? g_map[FR] : 1] = v;
+        }
+        g_peak_l = g_peak_r = 0.35;
+        snprintf(g_src, sizeof g_src, "tono %u Hz (puerto en ESTEREO: sale por los dos frontales)", g_tone_hz);
+        return;
+    }
 
     double step = 2.0 * M_PI * (double)g_tone_hz / (double)RATE;
     for (unsigned i = 0; i < GRAIN; i++) {
@@ -679,23 +779,43 @@ static void http_poll(void) {
     if (q) *q++ = 0;
 
     if (!strcmp(path, "/api/state")) {
-        char j[640];
+        // Con margen: un JSON truncado no parsea y la pagina se queda en blanco.
+        char j[1024];
         int jn = snprintf(j, sizeof j,
             "{\"mode\":\"%s\",\"map\":[%d,%d,%d,%d,%d,%d,%d,%d],"
             "\"g_front\":%.2f,\"g_center\":%.2f,\"g_lfe\":%.2f,"
             "\"g_rear_mid\":%.2f,\"g_rear_side\":%.2f,\"g_side\":%.2f,"
             "\"master\":%.2f,\"rear_ms\":%u,\"tone_hz\":%u,\"tone_ch\":%d,"
+            "\"build\":\"%s\","
             "\"port\":%d,\"nch\":%d,\"blocks\":%lu,\"src\":\"%s\","
+            "\"open_rc\":%d,\"vol_rc\":%d,\"cfg_rc\":%d,"
+            "\"out_rc\":%d,\"out_err\":%lu,"
             "\"peak_l\":%.3f,\"peak_r\":%.3f}",
             mode_name(g_mode),
             g_map[0], g_map[1], g_map[2], g_map[3], g_map[4], g_map[5], g_map[6], g_map[7],
             g_g_front, g_g_center, g_g_lfe, g_g_rear_mid, g_g_rear_side, g_g_side,
             g_master, g_rear_ms, g_tone_hz, g_tone_ch,
-            g_port, g_nch_real, g_blocks, g_src, g_peak_l, g_peak_r);
+            RS_BUILD,
+            g_port, g_nch_real, g_blocks, g_src,
+            g_open_rc, g_vol_rc, g_cfg_rc, g_out_rc, g_out_err,
+            g_peak_l, g_peak_r);
+        if (jn < 0 || (size_t)jn >= sizeof j) {
+            L("!! el JSON de /api/state no entro en el buffer (%d bytes)", jn);
+            jn = (int)sizeof j - 1;
+        }
         respond(c, "application/json", j, (size_t)jn);
     } else if (!strcmp(path, "/api/set") || !strcmp(path, "/api/tone")) {
         if (q) handle_query(q);
         respond(c, "application/json", "{\"ok\":1}", 8);
+    } else if (!strcmp(path, "/api/quit")) {
+        static const char ok[] = "{\"ok\":1,\"quit\":1}";
+        respond(c, "application/json", ok, sizeof ok - 1);
+        close(c);
+        L("cierre pedido desde el menu web: suelto el puerto de audio y salgo");
+        if (ao_close && g_port >= 0) ao_close(g_port);
+        if (g_log) fclose(g_log);
+        usleep(150000);                 // que termine de salir la respuesta
+        _exit(0);
     } else if (!strcmp(path, "/api/save")) {
         save_cfg();
         respond(c, "application/json", "{\"ok\":1}", 8);
@@ -708,15 +828,39 @@ static void http_poll(void) {
 // --------------------------------------------------------------------- main
 
 int main(void) {
-    if (!lock_instance()) return 0;
-
     mkdir(DIR_, 0777);
     mkdir(DIR_ "/music", 0777);
 
-    g_log = fopen(LOG_, "w");
+    // El log se abre ANTES del lock y en modo append: si no arrancamos porque
+    // habia otra instancia, eso tiene que quedar escrito. Antes se salia sin
+    // dejar una sola linea y parecia que el payload no se habia cargado.
+    g_log = fopen(LOG_, "a");
     if (!g_log) return 1;
 
-    L("=== radio-surround ===");
+    L("");
+    L("=== radio-surround === (build %s)", RS_BUILD);
+
+    if (!take_lock()) {
+        L("ya hay otra instancia viva: el puerto %d esta ocupado.", LOCK_PORT);
+        L("  Suspender la consola o sacar el USB NO mata el proceso anterior.");
+        L("  El menu web que ves en el celular lo sirve ESA instancia vieja,");
+        L("  con su codigo y su config, no el .elf que acabas de cargar.");
+
+        if (ask_old_to_quit()) L("  le pedi que se cierre; espero a que suelte el puerto");
+        else L("  no contesto /api/quit: es un build viejo que no sabe cerrarse solo");
+
+        int got = 0;
+        for (int i = 0; i < 50 && !got; i++) { usleep(100000); got = take_lock(); }
+
+        if (!got) {
+            L("!! la instancia vieja sigue viva despues de 5 s.");
+            L("   Reinicia la consola (apagado completo, no suspension) y carga");
+            L("   el payload UNA sola vez. No hay forma de matarla desde aca.");
+            fclose(g_log);
+            return 1;
+        }
+        L("  instancia vieja cerrada. Sigo yo.");
+    }
     find_usb();
     if (g_usb[0]) L("USB en %s", g_usb);
     else          L("sin USB escribible");
@@ -759,11 +903,22 @@ int main(void) {
                 st[i * 2]     = out[(size_t)i * NCH + pl];
                 st[i * 2 + 1] = out[(size_t)i * NCH + pr];
             }
-            ao_output(g_port, st);
+            g_out_rc = ao_output(g_port, st);
         } else {
-            ao_output(g_port, out);
+            g_out_rc = ao_output(g_port, out);
         }
         g_blocks++;
+
+        if (g_out_rc < 0) {
+            if (g_out_err == 0 || (g_out_err % 2000) == 0)
+                L("!! sceAudioOutOutput fallo: %d (%#x) en el bloque %lu",
+                  g_out_rc, (unsigned)g_out_rc, g_blocks);
+            g_out_err++;
+            usleep(5000);          // si falla al instante, no quemar la CPU
+        } else if ((g_blocks % 11250) == 0) {
+            L("vivo: %lu bloques (~%lu s), modo %s, fuente %s, fallos %lu",
+              g_blocks, g_blocks * GRAIN / RATE, mode_name(g_mode), g_src, g_out_err);
+        }
     }
 
     return 0;

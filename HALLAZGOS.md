@@ -103,6 +103,22 @@ de abajo puede volver a colapsar.
   no sirven tal como los anote, o apuntan a otra cosa en este build. No son necesarios
   para la ruta B, pero no hay que confiar en ellos.
 
+### Segunda corrida del diagnostico (20/12/2026, pid=138)
+
+Una segunda pasada de radio-diag sobre el mismo build dio `mixer = 0`, `engine = 0` y
+`radiomgr = 0`, y aborto sin poder escanear. No es que los offsets esten mal: el
+`vtable[0]` verifico OK en la misma corrida, asi que la lectura de memoria del juego
+funcionaba. Lo que cambio fue el momento.
+
+**El payload lee los globales una sola vez, apenas detecta el proceso.** El proceso
+`eboot.bin` aparece en la tabla de procesos antes de que el motor de audio se
+inicialice, asi que si el payload engancha temprano, lee ceros y se da por vencido.
+En la primera corrida (pid=108) engancho mas tarde y los leyo poblados.
+
+Consecuencia practica: cualquier cosa que lea esos globales tiene que **reintentar hasta
+que den distinto de cero**, no leer una vez. `fill_game()` en radio-surround ya lo hace
+(vuelve a llamar a `game_setup()` mientras `g_pool` sea 0), pero el diagnostico viejo no.
+
 ## Dos rutas posibles
 
 ### Ruta A — ensanchar el camino interno (barata, resultado incierto)
