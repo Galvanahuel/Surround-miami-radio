@@ -17,13 +17,13 @@ endif
 ELF := radio-surround.elf
 
 CFLAGS  := -Wall -g -O2
-# sin(), cos() del upmix y de la sonda de tonos
-LDLIBS  := -lm
+# Sin -lm: el SDK no trae libm separada (ld.lld: unable to find library -lm).
+# El seno lo calculamos nosotros en main.c, asi que no hace falta.
 
 all: $(ELF)
 
 $(ELF): main.c
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $^
 
 clean:
 	rm -f $(ELF)

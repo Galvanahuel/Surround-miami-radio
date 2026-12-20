@@ -35,7 +35,6 @@
 #include <fcntl.h>
 #include <time.h>
 #include <errno.h>
-#include <math.h>
 #include <dirent.h>
 #include <dlfcn.h>
 
@@ -144,12 +143,19 @@ static void L(const char *fmt, ...) {
     va_end(ap);
 }
 
-static void sleep_ms(unsigned ms) {
-    struct timespec ts;
-    ts.tv_sec  = (time_t)(ms / 1000u);
-    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
-        ;
+// Seno y valor absoluto propios: el SDK no trae libm separada y enlazar -lm
+// falla. Para un tono de prueba y para medir picos, esto sobra.
+// Bhaskara I: error maximo ~0.0016, inaudible en un tono.
+static double rs_abs(double x) { return x < 0 ? -x : x; }
+
+static double rs_sin(double x) {
+    while (x >  M_PI) x -= 2.0 * M_PI;
+    while (x < -M_PI) x += 2.0 * M_PI;
+    int neg = x < 0;
+    if (neg) x = -x;                       // sin(-x) = -sin(x)
+    double t = x * (M_PI - x);
+    double v = (16.0 * t) / (5.0 * M_PI * M_PI - 4.0 * t);
+    return neg ? -v : v;
 }
 
 static double clampd(double v, double lo, double hi) {
@@ -231,8 +237,8 @@ static void upmix_block(const float *l, const float *r, int16_t *out, unsigned n
 
     for (unsigned i = 0; i < n; i++) {
         double L_ = l[i], R_ = r[i];
-        if (fabs(L_) > pl) pl = fabs(L_);
-        if (fabs(R_) > pr) pr = fabs(R_);
+        if (rs_abs(L_) > pl) pl = rs_abs(L_);
+        if (rs_abs(R_) > pr) pr = rs_abs(R_);
 
         double mid = (L_ + R_) * 0.5, side = (L_ - R_) * 0.5;
 
@@ -278,7 +284,7 @@ static void fill_tone(int16_t *out) {
 
     double step = 2.0 * M_PI * (double)g_tone_hz / (double)RATE;
     for (unsigned i = 0; i < GRAIN; i++) {
-        int16_t v = (int16_t)(sin(g_tone_ph) * 0.35 * 32767.0);
+        int16_t v = (int16_t)(rs_sin(g_tone_ph) * 0.35 * 32767.0);
         g_tone_ph += step;
         if (g_tone_ph > 2.0 * M_PI) g_tone_ph -= 2.0 * M_PI;
         int16_t *f = out + (size_t)i * NCH;
