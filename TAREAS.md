@@ -7,7 +7,8 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Investigar la forma en la que se crean los mods para gta 6 de ps5
 - [ ] Investigar viabilidad de solo convertir las canciones, no todo el audio
 - [ ] Medir cuanto vale n = u16 en wp+0x78 del wave player de la radio (decide el proyecto)
-- [ ] Compilar radio-diag con el ps5-payload-sdk y enviarlo con elfldr
+- [ ] Crear repo en GitHub y empujar para que Actions compile el .elf
+- [ ] Copiar radio-diag.elf al USB y cargarlo con PLDMGR antes de abrir el juego
 - [ ] Correr el diagnostico manejando con la radio puesta y bajar diag.log por FTP
 - [ ] Probar abrir puerto de audio propio con sceAudioOutOpen param 2 (S16 8CH)
 - [ ] Determinar empiricamente el orden de canales del puerto de 8 (tono por canal)
