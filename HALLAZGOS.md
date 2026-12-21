@@ -119,6 +119,60 @@ Consecuencia practica: cualquier cosa que lea esos globales tiene que **reintent
 que den distinto de cero**, no leer una vez. `fill_game()` en radio-surround ya lo hace
 (vuelve a llamar a `game_setup()` mientras `g_pool` sea 0), pero el diagnostico viejo no.
 
+## MEDICION DE LA RUTA B EN CONSOLA (20/12/2026)
+
+Leido en vivo desde el menu web del payload corriendo en la consola (192.168.1.98),
+con el juego cerrado y tambien con el juego abierto.
+
+| Llamada | Resultado |
+|---|---|
+| `sceAudioOutOpen(0xFF, 0, 0, 256, 48000, 2)` | handle `0x20000000`, **8 canales** |
+| `sceAudioOutSetVolume(flag=0xFF, 0 dB)` | **0** (exito) |
+| `sceAudioOutOutput` | **256** por bloque, **0 fallos en 98.000 bloques** |
+| `sceAudioOutExConfigureOutput(0,0,6,1,0)` | **0x80D11BFF** (falla) |
+| Ritmo del bucle | **184,4 bloques/s** contra 187,5 teoricos (0,98x) |
+| Sonido en los parlantes | **ninguno**, en ningun canal fisico (0 a 7) |
+
+### El puerto esta clockeado pero no llega a la salida
+
+Que el bucle vaya a 0,98x del ritmo teorico significa que `sceAudioOutOutput` **bloquea
+esperando al reloj de audio**: si el puerto fuera un descarte inmediato, el contador
+volaria a miles de bloques por segundo. Hay un consumidor real tomando los bloques a
+48 kHz.
+
+**Pero eso no prueba que el audio llegue a los parlantes.** Un puerto puede estar
+clockeado por el subsistema de audio y aun asi descartarse rio abajo, o ir a un sink que
+nadie mezcla hacia el HDMI. La distincion importa: toda la cadena del lado del proceso
+da exito y el sonido igual no sale.
+
+### Los dos sospechosos
+
+1. **`sceAudioOutExConfigureOutput` falla.** Es justo la llamada que deberia pasar la
+   salida HDMI a LPCM multicanal. Sin eso, un puerto de 8 canales puede no tener a donde
+   ir.
+2. **El puerto se abria con `userId = 0xFF`, que es el usuario SISTEMA.** VI-Patch usa
+   `0xFF`, pero **desde dentro de SceShellUI**, que ya es un proceso de sistema. Desde un
+   payload suelto, el mismo valor puede dar un puerto que abre, acepta datos y se clockea
+   sin que nadie lo mezcle.
+
+Por eso el payload ahora barre combinaciones de `(type, userId, param)` desde el menu, en
+vez de asumir una. El caso que mas separa es el **altavoz del mando** (`type = 4`,
+mono): si ahi suena, el payload puede sacar audio y el problema es especificamente el
+ruteo al HDMI; si no suena en ninguna combinacion, la conclusion es que un payload suelto
+no puede sacar audio y hay que inyectar en SceShellUI, como la hipotesis previa.
+
+### Hallazgos incidentales de esta sesion
+
+- **El socket aceptado hereda `O_NONBLOCK`** del socket de escucha en FreeBSD. Como
+  `recv()` se llama microsegundos despues del `accept()`, devolvia `EAGAIN` y el menu
+  cerraba la conexion sin contestar. `SO_RCVTIMEO` no aplica a sockets no bloqueantes.
+  Esto hizo que durante toda la sesion anterior no hubiera forma de confiar en que un
+  cambio hecho desde el celular hubiera llegado al payload.
+- **Quitar el USB o suspender la consola no mata el payload.** Una instancia vieja se
+  queda con el puerto de audio y con el 8080, y la nueva salia en el lock *antes* de
+  abrir el log, sin dejar rastro.
+- El mod **nunca copiaba el log al USB**, aunque el README lo prometia.
+
 ## Dos rutas posibles
 
 ### Ruta A — ensanchar el camino interno (barata, resultado incierto)

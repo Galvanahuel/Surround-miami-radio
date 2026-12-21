@@ -29,5 +29,9 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Si el payload suelto no puede sacar audio, abrir el puerto desde SceShellUI como hace VI-Patch
 - [ ] Apagar la consola del todo antes de probar el build nuevo: la instancia vieja sigue viva
 - [ ] Verificar en el menu que el campo build coincida con el .elf recien cargado
+- [ ] Probar el altavoz del mando en el menu: si suena, el problema es solo el ruteo al HDMI
+- [ ] Barrer las 8 combinaciones de puerto del menu con la sonda encendida y anotar cual suena
+- [ ] Averiguar que significa el error 0x80D11BFF de sceAudioOutExConfigureOutput
+- [ ] Si ninguna combinacion suena, inyectar en SceShellUI como hace VI-Patch
 
 ## Completadas
