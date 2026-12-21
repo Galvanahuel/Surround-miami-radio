@@ -368,12 +368,24 @@ static int audio_open(void) {
     if (u) {
         us_init    = (int (*)(const void *))dlsym(u, "sceUserServiceInitialize");
         us_getuser = (int (*)(int *))dlsym(u, "sceUserServiceGetInitialUser");
-        if (us_init) us_init(NULL);
+
+        // El parametro es una struct con la prioridad del hilo interno. Pasarle
+        // NULL no inicializa nada, y por eso GetInitialUser devolvia 0x80940004.
+        if (us_init) {
+            struct { int32_t priority; } prm = { 700 };   // SCE_KERNEL_PRIO_FIFO_DEFAULT
+            int rc = us_init(&prm);
+            L("sceUserServiceInitialize(prio=700) -> %d (%#x)", rc, (unsigned)rc);
+            if (rc != 0) {
+                rc = us_init(NULL);
+                L("sceUserServiceInitialize(NULL) -> %d (%#x)", rc, (unsigned)rc);
+            }
+        } else L("!! sin sceUserServiceInitialize");
+
         if (us_getuser) {
             int uid = -1;
             int rc = us_getuser(&uid);
             if (rc == 0 && uid > 0) { g_user_initial = uid; L("usuario logueado: %#x", (unsigned)uid); }
-            else L("sceUserServiceGetInitialUser -> %d (%#x)", rc, (unsigned)rc);
+            else L("sceUserServiceGetInitialUser -> %d (%#x), uid=%#x", rc, (unsigned)rc, (unsigned)uid);
         } else L("!! sin sceUserServiceGetInitialUser");
     } else L("!! dlopen(libSceUserService.sprx) fallo");
 
@@ -746,6 +758,7 @@ static void set_key(const char *k, const char *v) {
     else if (!strcmp(k, "rear_ms"))     g_rear_ms     = (unsigned)atoi(v);
     else if (!strcmp(k, "tone_hz"))     g_tone_hz     = (unsigned)atoi(v);
     else if (!strcmp(k, "ch"))          g_tone_ch     = atoi(v);
+    else if (!strcmp(k, "tone_ch"))     g_tone_ch     = atoi(v);
     else if (!strcmp(k, "port_type"))   g_next_type   = atoi(v);
     else if (!strcmp(k, "port_user"))   g_next_user   = atoi(v);
     else if (!strcmp(k, "port_param"))  g_next_param  = atoi(v);
@@ -762,14 +775,14 @@ static void save_cfg(void) {
       "map=%d,%d,%d,%d,%d,%d,%d,%d\n"
       "g_front=%.2f\ng_center=%.2f\ng_lfe=%.2f\n"
       "g_rear_mid=%.2f\ng_rear_side=%.2f\ng_side=%.2f\n"
-      "rear_ms=%u\nmaster=%.2f\ntone_hz=%u\n"
+      "rear_ms=%u\nmaster=%.2f\ntone_hz=%u\ntone_ch=%d\n"
       "# Puerto de audio para el PROXIMO arranque (el menu los escribe).\n"
       "# port_user: 0 = usuario logueado, 255 = sistema\n"
       "port_type=%d\nport_user=%d\nport_param=%d\n",
       mode_name(g_mode),
       g_map[0], g_map[1], g_map[2], g_map[3], g_map[4], g_map[5], g_map[6], g_map[7],
       g_g_front, g_g_center, g_g_lfe, g_g_rear_mid, g_g_rear_side, g_g_side,
-      g_rear_ms, g_master, g_tone_hz,
+      g_rear_ms, g_master, g_tone_hz, g_tone_ch,
       g_next_type  >= 0 ? g_next_type  : g_p_type,
       g_next_user  >= 0 ? g_next_user  : g_p_user,
       g_next_param >= 0 ? g_next_param : g_p_param);
@@ -941,6 +954,9 @@ static void http_poll(void) {
         respond(c, "application/json", j, (size_t)jn);
     } else if (!strcmp(path, "/api/set") || !strcmp(path, "/api/tone")) {
         if (q) handle_query(q);
+        // La sonda se guarda sola: probar una combinacion obliga a recargar, y
+        // si el canal no sobrevive la recarga no se oye nada y parece que fallo.
+        if (!strcmp(path, "/api/tone")) save_cfg();
         respond(c, "application/json", "{\"ok\":1}", 8);
     } else if (!strcmp(path, "/api/port")) {
         int t = g_p_type, u = g_p_user, pa = g_p_param;   // 0 en user = usuario logueado

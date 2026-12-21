@@ -129,7 +129,7 @@ con el juego cerrado y tambien con el juego abierto.
 | `sceAudioOutOpen(0xFF, 0, 0, 256, 48000, 2)` | handle `0x20000000`, **8 canales** |
 | `sceAudioOutSetVolume(flag=0xFF, 0 dB)` | **0** (exito) |
 | `sceAudioOutOutput` | **256** por bloque, **0 fallos en 98.000 bloques** |
-| `sceAudioOutExConfigureOutput(0,0,6,1,0)` | **0x80D11BFF** (falla) |
+| `sceAudioOutExConfigureOutput(0,0,6,1,0)` | **0x809B00FF** (falla) |
 | Ritmo del bucle | **184,4 bloques/s** contra 187,5 teoricos (0,98x) |
 | Sonido en los parlantes | **ninguno**, en ningun canal fisico (0 a 7) |
 
@@ -192,6 +192,52 @@ reabrir**, asi que lo que agota el recurso es haber abierto y cerrado, no la com
 Tambien digno de anotar: que el 8ch fallara en un arranque y funcionara en el anterior
 quiere decir que **la disponibilidad de 8 canales varia entre arranques**. No es
 determinista por la combinacion sola.
+
+### El log del arranque, leido por HTTP (21/12/2026)
+
+Con `/api/log` ya se puede leer el arranque entero sin USB ni FTP. Tres sesiones seguidas
+dicen lo mismo:
+
+```
+simbolos: Init=si SetVolume=si ExConfigureOutput=si
+sceAudioOutInit -> 0 (0)
+sceUserServiceGetInitialUser -> -2137784316 (0x80940004)
+sceAudioOutOpen(user=0xff, type=4 PADSPK, param=0, 1 ch) -> 0x80260011
+sceAudioOutOpen(user=0xff, type=0 MAIN,   param=2, 8 ch) -> 0x20000000
+  sceAudioOutSetVolume(flag=0xff, 0dB) -> 0
+  sceAudioOutExConfigureOutput(0,0,6,1,0) -> 0x809B00FF
+```
+
+Tres cosas:
+
+1. **`sceUserServiceGetInitialUser` falla con `0x80940004`.** Se llamaba
+   `sceUserServiceInitialize(NULL)` y eso no inicializa nada: el parametro es una struct
+   con la prioridad del hilo interno. Sin usuario real, `PADSPK` no se puede probar, y es
+   justo la prueba que separa "el proceso no puede sacar audio" de "el ruteo al HDMI
+   falla". Por eso el altavoz del mando nunca iba a sonar.
+
+2. **`PADSPK` falla con `0x80260011` en un proceso RECIEN arrancado**, antes de cualquier
+   `sceAudioOutClose`. Eso **matiza la conclusion anterior**: `0x80260011` no es solo
+   "se agoto el cupo por haber cerrado un puerto". Aparece tambien en el primer intento
+   cuando la combinacion no es valida para este proceso, como PADSPK con el usuario
+   sistema, que no tiene mando asociado. Lo que sigue en pie es que tras un
+   `sceAudioOutClose` ninguna combinacion vuelve a abrir, pero el codigo por si solo no
+   prueba agotamiento.
+
+3. **`MAIN` 8ch abre siempre** (`0x20000000`), con volumen 0 dB y `sceAudioOutOutput`
+   devolviendo 256 con 0 fallos, y aun asi no se oye nada. Lo unico que falla en esa
+   combinacion es `sceAudioOutExConfigureOutput`, con **`0x809B00FF`**, que es de otra
+   familia de errores (`0x809B....`) y no de `libSceAudioOut`.
+
+   *(Antes reporte ese codigo como `0x80D11BFF`: lo transcribi mal a mano. El valor real
+   es `0x809B00FF`.)*
+
+### Lo que todavia no se probo
+
+Nunca se escucho un tono por un puerto **estereo** funcionando. En la corrida donde el
+puerto quedo en estereo, `tone_ch` estaba en -1, o sea la sonda en pausa. Y como
+`tone_ch` no se guardaba en la config, cada recarga para probar una combinacion volvia a
+dejar la sonda muda. Es el agujero mas barato de tapar y va primero.
 
 ### Hallazgos incidentales de esta sesion
 
