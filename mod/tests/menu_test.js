@@ -18,17 +18,17 @@ let state = { mode:'wav', map:[0,1,2,3,4,5,6,7], g_front:1, g_center:0, g_lfe:0,
   g_rear_mid:0.5, g_rear_side:0.45, g_side:0, master:0.9, rear_ms:18,
   tone_hz:440, tone_ch:-1, port:3, nch:8, blocks:1234, src:'wav: x.wav',
   peak_l:0.5, peak_r:0.4, build:'Dec 20 2026 19:00:00',
-  p_type:0, p_user:255, p_param:2, uid:-1,
+  p_type:0, p_user:255, p_param:2, uid:-1, n_type:-1, n_user:-1, n_param:-1,
   open_rc:3, vol_rc:0, cfg_rc:-2137325313, out_rc:256, out_err:0 };
 
 global.fetch = (p) => { calls.push(p);
   const body = p.includes('/api/state') ? state
-             : p.includes('/api/port')  ? {ok:1, open_rc:7, nch:2}
+             : p.includes('/api/port')  ? {ok:1, saved:1, type:4, user:0, param:0}
              : {ok:1};
   return Promise.resolve({ json:()=>Promise.resolve(body) }); };
 
 // contenedores que la pagina espera
-['chg','mapg','sliders','st','w','portg','portnow',
+['chg','mapg','sliders','st','w','portg','portnow','logbox',
  'm_probe','m_wav','m_game','m_idle'].forEach(id=>{
   const e = mk('div'); e.id = id;
 });
@@ -53,11 +53,13 @@ require('./page.js');
   r.push(['estado muestra rc de abrir', els['st'].textContent.includes('abrir:')]);
   // el altavoz del mando es el ultimo: type 4, param 0 (mono), usuario logueado
   els['portg'].children[7].onclick();
-  r.push(['altavoz del mando pide type=4&user=1&param=0',
-          calls.some(c=>c==='/api/port?type=4&user=1&param=0')]);
+  r.push(['altavoz del mando pide type=4&user=0&param=0',
+          calls.some(c=>c==='/api/port?type=4&user=0&param=0')]);
   els['portg'].children[0].onclick();
   r.push(['MAIN 8ch sistema pide user=255',
           calls.some(c=>c==='/api/port?type=0&user=255&param=2')]);
+  r.push(['estado nombra la eleccion pendiente',
+          els['st'].textContent.includes('proximo arranque')]);
 
   // simular click en canal 3
   els['chg'].children[3].onclick();

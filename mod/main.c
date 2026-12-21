@@ -136,6 +136,14 @@ static int   g_p_type  = 0;
 static int   g_p_user  = 0xFF;
 static int   g_p_param = 2;
 
+// Medido en consola: tras un sceAudioOutClose, este proceso NO vuelve a abrir
+// ningun puerto (0x80260011 en todas las combinaciones, incluida la que acababa
+// de funcionar). O sea: una sola apertura exitosa por vida del proceso. Por eso
+// la combinacion se ELIGE PARA EL PROXIMO ARRANQUE y no se reabre en caliente.
+static int   g_next_type  = -1;        // -1 = sin preferencia guardada
+static int   g_next_user  = -1;
+static int   g_next_param = -1;
+
 // Diagnostico de la salida: sin esto, un fallo de sceAudioOut es silencioso
 // y no hay forma de distinguirlo de "el puerto anda pero no se oye".
 #define RC_NOINTENTADO 0x7FFFFFFF    // no puede ser ni handle ni error
@@ -297,7 +305,14 @@ static const char *type_name(int t) {
 static int audio_open_with(int type, int user, int param) {
     if (!ao_open) return 0;
 
-    if (g_port >= 0 && ao_close) { ao_close(g_port); g_port = -1; }
+    // Ojo: aca NO se cierra un puerto previo. Cerrarlo deja al proceso sin poder
+    // abrir ninguno otra vez. audio_open_with solo se llama en el arranque,
+    // cuando todavia no hay puerto, o despues de un intento fallido (que no
+    // consume el cupo).
+    if (g_port >= 0) {
+        L("!! audio_open_with con un puerto ya abierto (%d): no lo toco", g_port);
+        return 1;
+    }
 
     unsigned nch = param_nch(param);
     g_open_rc = ao_open(user, type, 0, GRAIN, RATE, (uint32_t)param);
@@ -362,11 +377,25 @@ static int audio_open(void) {
         } else L("!! sin sceUserServiceGetInitialUser");
     } else L("!! dlopen(libSceUserService.sprx) fallo");
 
-    // Orden de intentos: lo que mas chances tiene primero.
     int user = g_user_initial > 0 ? g_user_initial : 0xFF;
-    if (audio_open_with(0, user, 2)) return 1;                 // MAIN 8ch, usuario real
-    if (user != 0xFF && audio_open_with(0, 0xFF, 2)) return 1; // MAIN 8ch, sistema
-    if (audio_open_with(0, user, 1)) return 2;                 // MAIN estereo
+
+    // 1) La combinacion elegida desde el menu en la corrida anterior. Un intento
+    //    fallido no consume el cupo, asi que probarla primero no cuesta nada.
+    if (g_next_type >= 0) {
+        int u = g_next_user == 0 ? user : g_next_user;
+        L("probando la combinacion elegida en el menu: type=%d user=%#x param=%d",
+          g_next_type, (unsigned)u, g_next_param);
+        if (audio_open_with(g_next_type, u, g_next_param))
+            return g_nch_real == 8 ? 1 : 2;
+        L("  no abrio; sigo con la escalera por defecto");
+    }
+
+    // 2) Escalera por defecto, de mas a menos canales.
+    if (audio_open_with(0, 0xFF, 2)) return 1;                  // MAIN 8ch sistema
+    if (user != 0xFF && audio_open_with(0, user, 2)) return 1;   // MAIN 8ch usuario
+    if (audio_open_with(0, 0xFF, 6)) return 1;                  // MAIN 8ch STD
+    if (audio_open_with(0, 0xFF, 1)) return 2;                  // MAIN estereo sistema
+    if (user != 0xFF && audio_open_with(0, user, 1)) return 2;   // MAIN estereo usuario
     L("!! no se pudo abrir ningun puerto de audio");
     return 0;
 }
@@ -717,6 +746,9 @@ static void set_key(const char *k, const char *v) {
     else if (!strcmp(k, "rear_ms"))     g_rear_ms     = (unsigned)atoi(v);
     else if (!strcmp(k, "tone_hz"))     g_tone_hz     = (unsigned)atoi(v);
     else if (!strcmp(k, "ch"))          g_tone_ch     = atoi(v);
+    else if (!strcmp(k, "port_type"))   g_next_type   = atoi(v);
+    else if (!strcmp(k, "port_user"))   g_next_user   = atoi(v);
+    else if (!strcmp(k, "port_param"))  g_next_param  = atoi(v);
     else if (!strcmp(k, "scan_back"))   g_scan_back   = strtoul(v, NULL, 0);
     else if (!strcmp(k, "scan_fwd"))    g_scan_fwd    = strtoul(v, NULL, 0);
 }
@@ -730,11 +762,17 @@ static void save_cfg(void) {
       "map=%d,%d,%d,%d,%d,%d,%d,%d\n"
       "g_front=%.2f\ng_center=%.2f\ng_lfe=%.2f\n"
       "g_rear_mid=%.2f\ng_rear_side=%.2f\ng_side=%.2f\n"
-      "rear_ms=%u\nmaster=%.2f\ntone_hz=%u\n",
+      "rear_ms=%u\nmaster=%.2f\ntone_hz=%u\n"
+      "# Puerto de audio para el PROXIMO arranque (el menu los escribe).\n"
+      "# port_user: 0 = usuario logueado, 255 = sistema\n"
+      "port_type=%d\nport_user=%d\nport_param=%d\n",
       mode_name(g_mode),
       g_map[0], g_map[1], g_map[2], g_map[3], g_map[4], g_map[5], g_map[6], g_map[7],
       g_g_front, g_g_center, g_g_lfe, g_g_rear_mid, g_g_rear_side, g_g_side,
-      g_rear_ms, g_master, g_tone_hz);
+      g_rear_ms, g_master, g_tone_hz,
+      g_next_type  >= 0 ? g_next_type  : g_p_type,
+      g_next_user  >= 0 ? g_next_user  : g_p_user,
+      g_next_param >= 0 ? g_next_param : g_p_param);
     fclose(f);
     L("config guardada en %s", CFG_);
 }
@@ -873,7 +911,7 @@ static void http_poll(void) {
 
     if (!strcmp(path, "/api/state")) {
         // Con margen: un JSON truncado no parsea y la pagina se queda en blanco.
-        char j[1280];
+        char j[1408];
         int jn = snprintf(j, sizeof j,
             "{\"mode\":\"%s\",\"map\":[%d,%d,%d,%d,%d,%d,%d,%d],"
             "\"g_front\":%.2f,\"g_center\":%.2f,\"g_lfe\":%.2f,"
@@ -881,6 +919,7 @@ static void http_poll(void) {
             "\"master\":%.2f,\"rear_ms\":%u,\"tone_hz\":%u,\"tone_ch\":%d,"
             "\"build\":\"%s\","
             "\"p_type\":%d,\"p_user\":%d,\"p_param\":%d,\"uid\":%d,"
+            "\"n_type\":%d,\"n_user\":%d,\"n_param\":%d,"
             "\"port\":%d,\"nch\":%d,\"blocks\":%lu,\"src\":\"%s\","
             "\"open_rc\":%d,\"vol_rc\":%d,\"cfg_rc\":%d,"
             "\"out_rc\":%d,\"out_err\":%lu,"
@@ -891,6 +930,7 @@ static void http_poll(void) {
             g_master, g_rear_ms, g_tone_hz, g_tone_ch,
             RS_BUILD,
             g_p_type, g_p_user, g_p_param, g_user_initial,
+            g_next_type, g_next_user, g_next_param,
             g_port, g_nch_real, g_blocks, g_src,
             g_open_rc, g_vol_rc, g_cfg_rc, g_out_rc, g_out_err,
             g_peak_l, g_peak_r);
@@ -903,7 +943,7 @@ static void http_poll(void) {
         if (q) handle_query(q);
         respond(c, "application/json", "{\"ok\":1}", 8);
     } else if (!strcmp(path, "/api/port")) {
-        int t = g_p_type, u = g_p_user, pa = g_p_param;
+        int t = g_p_type, u = g_p_user, pa = g_p_param;   // 0 en user = usuario logueado
         if (q) {
             char *save = NULL;
             for (char *tok = strtok_r(q, "&", &save); tok; tok = strtok_r(NULL, "&", &save)) {
@@ -913,16 +953,37 @@ static void http_poll(void) {
                 int v = (int)strtol(eq + 1, NULL, 0);
                 if      (!strcmp(tok, "type"))  t  = v;
                 else if (!strcmp(tok, "param")) pa = v;
-                else if (!strcmp(tok, "user"))  u  = v ? v : (g_user_initial > 0 ? g_user_initial : 0xFF);
+                else if (!strcmp(tok, "user"))  u  = v;   // 0 = usuario logueado, 0xFF = sistema
             }
         }
-        L("menu: reabrir puerto type=%d user=%#x param=%d", t, (unsigned)u, pa);
-        int okp = audio_open_with(t, u, pa);
-        if (!okp) L("  fallo; el puerto queda cerrado hasta que elijas otra combinacion");
-        char j[160];
-        int jn = snprintf(j, sizeof j, "{\"ok\":%d,\"open_rc\":%d,\"nch\":%d}",
-                          okp, g_open_rc, g_nch_real);
+        // No se reabre en caliente: cerrar el puerto deja al proceso sin audio
+        // para siempre. Se guarda la eleccion y se aplica al volver a cargar.
+        g_next_type  = t;
+        g_next_user  = u;
+        g_next_param = pa;
+        save_cfg();
+        L("menu: combinacion elegida para el proximo arranque: type=%d user=%#x param=%d",
+          t, (unsigned)u, pa);
+        char j[192];
+        int jn = snprintf(j, sizeof j,
+            "{\"ok\":1,\"saved\":1,\"type\":%d,\"user\":%d,\"param\":%d}", t, u, pa);
         respond(c, "application/json", j, (size_t)jn);
+    } else if (!strcmp(path, "/api/log")) {
+        // Las ultimas lineas del log, para diagnosticar sin USB ni FTP.
+        static char lb[16384];
+        size_t ln = 0;
+        FILE *f = fopen(LOG_, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            long off = sz > (long)sizeof lb - 1 ? sz - ((long)sizeof lb - 1) : 0;
+            fseek(f, off, SEEK_SET);
+            ln = fread(lb, 1, sizeof lb - 1, f);
+            fclose(f);
+        }
+        lb[ln] = 0;
+        if (ln == 0) { snprintf(lb, sizeof lb, "(no se pudo leer %s)\n", LOG_); ln = strlen(lb); }
+        respond(c, "text/plain; charset=utf-8", lb, ln);
     } else if (!strcmp(path, "/api/quit")) {
         static const char ok[] = "{\"ok\":1,\"quit\":1}";
         respond(c, "application/json", ok, sizeof ok - 1);
