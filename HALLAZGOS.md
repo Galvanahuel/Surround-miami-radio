@@ -161,6 +161,38 @@ mono): si ahi suena, el payload puede sacar audio y el problema es especificamen
 ruteo al HDMI; si no suena en ninguna combinacion, la conclusion es que un payload suelto
 no puede sacar audio y hay que inyectar en SceShellUI, como la hipotesis previa.
 
+### Una sola apertura de puerto por vida del proceso (21/12/2026)
+
+Leido en vivo del menu web, build de las 01:01:
+
+```
+p_type=0  p_user=255  p_param=1      <- ultima apertura EXITOSA: MAIN estereo sistema
+port=-1   open_rc=0x80260011         <- ahora no abre ninguna combinacion
+blocks=12762  out_rc=256  out_err=0  <- saco audio ~68 s y se corto
+uid=-1                               <- sceUserServiceGetInitialUser no devolvio usuario
+```
+
+`p_type`, `p_user` y `p_param` solo se escriben cuando la apertura tiene exito, asi que
+cuentan la secuencia completa: en el arranque el intento de **8 canales fallo** y cayo a
+estereo, el puerto funciono ~68 s, y el primer boton del menu lo cerro. Desde entonces
+**ninguna combinacion vuelve a abrir**, ni siquiera `MAIN 8ch sistema`, que es exactamente
+la que habia funcionado en la corrida de las 18:55.
+
+**Conclusion: el proceso tiene una sola apertura exitosa de puerto por vida.** Un intento
+fallido no consume el cupo (en el arranque fallo 8ch y despues abrio estereo), pero
+`sceAudioOutClose` es una puerta de ida. Reabrir en caliente no es una opcion: la
+combinacion hay que elegirla **antes** de la unica apertura, o sea en el arranque.
+
+`0x80260011` esta en la familia `0x8026xxxx` de `libSceAudioOut`. La wiki de psdevwiki
+ubica `0x80260010`-`0x80260012` como errores de memoria, **recurso de sistema** y evento
+de transferencia. No encontre una fuente que fije el nombre exacto del `0x...11`, pero el
+dato decisivo no depende del nombre: **la misma combinacion que funciono al abrir falla al
+reabrir**, asi que lo que agota el recurso es haber abierto y cerrado, no la combinacion.
+
+Tambien digno de anotar: que el 8ch fallara en un arranque y funcionara en el anterior
+quiere decir que **la disponibilidad de 8 canales varia entre arranques**. No es
+determinista por la combinacion sola.
+
 ### Hallazgos incidentales de esta sesion
 
 - **El socket aceptado hereda `O_NONBLOCK`** del socket de escucha en FreeBSD. Como

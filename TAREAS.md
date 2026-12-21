@@ -33,5 +33,9 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Barrer las 8 combinaciones de puerto del menu con la sonda encendida y anotar cual suena
 - [ ] Averiguar que significa el error 0x80D11BFF de sceAudioOutExConfigureOutput
 - [ ] Si ninguna combinacion suena, inyectar en SceShellUI como hace VI-Patch
+- [ ] Cargar el build nuevo y mandar el log con el boton Ver el log del menu
+- [ ] Averiguar por que sceUserServiceGetInitialUser devuelve uid=-1
+- [ ] Probar una combinacion por carga de payload (cerrar el mod entre prueba y prueba)
+- [ ] Entender por que el puerto de 8 canales abre en un arranque y falla en el siguiente
 
 ## Completadas
