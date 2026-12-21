@@ -86,6 +86,7 @@ enum { M_IDLE, M_PROBE, M_WAV, M_GAME };
 // ------------------------------------------------------------------- estado
 
 static FILE    *g_log;
+static FILE    *g_log_usb;          // copia en el USB, si hay uno escribible
 static char     g_usb[64];
 
 static int      g_mode = M_PROBE;
@@ -121,6 +122,20 @@ static int (*ao_setvol)(int, int, const int *);
 static int (*ao_cfgout)(int, int, int, int, int);
 static int   g_port = -1;
 
+// libSceUserService: 0xFF es el usuario SISTEMA. Un puerto del usuario sistema
+// puede abrirse y clockearse sin que nadie lo mezcle hacia el HDMI. Para probar
+// con el usuario real logueado hace falta su id.
+static int (*us_init)(const void *);
+static int (*us_getuser)(int *);
+static int   g_user_initial = -1;
+
+// Combinacion del puerto, cambiable desde el menu para barrer el espacio.
+// type:  0 MAIN, 1 BGM, 2 VOICE, 3 PERSONAL, 4 PADSPK (altavoz del mando)
+// param: 0 S16 mono, 1 S16 estereo, 2 S16 8ch, 6 S16 8ch STD
+static int   g_p_type  = 0;
+static int   g_p_user  = 0xFF;
+static int   g_p_param = 2;
+
 // Diagnostico de la salida: sin esto, un fallo de sceAudioOut es silencioso
 // y no hay forma de distinguirlo de "el puerto anda pero no se oye".
 #define RC_NOINTENTADO 0x7FFFFFFF    // no puede ser ni handle ni error
@@ -153,9 +168,18 @@ static uint32_t g_wav_left;
 
 static void L(const char *fmt, ...) {
     va_list ap;
-    va_start(ap, fmt);
-    if (g_log) { vfprintf(g_log, fmt, ap); fputc('\n', g_log); fflush(g_log); }
-    va_end(ap);
+    if (g_log) {
+        va_start(ap, fmt);
+        vfprintf(g_log, fmt, ap); fputc('\n', g_log); fflush(g_log);
+        va_end(ap);
+    }
+    // El log del USB se escribe en paralelo, no se "copia al final": el payload
+    // no termina nunca, asi que una copia al salir no llegaba a existir.
+    if (g_log_usb) {
+        va_start(ap, fmt);
+        vfprintf(g_log_usb, fmt, ap); fputc('\n', g_log_usb); fflush(g_log_usb);
+        va_end(ap);
+    }
 }
 
 // Seno y valor absoluto propios: el SDK no trae libm separada y enlazar -lm
@@ -250,6 +274,59 @@ static const char *mode_name(int m) {
 
 // ---------------------------------------------------------------- salida 8ch
 
+static unsigned param_nch(int param) {
+    switch (param) {
+        case 0: case 3: return 1;          // mono
+        case 1: case 4: return 2;          // estereo
+        default:        return 8;          // 2, 5, 6, 7 -> 8 canales
+    }
+}
+
+static const char *type_name(int t) {
+    switch (t) {
+        case 0: return "MAIN";
+        case 1: return "BGM";
+        case 2: return "VOICE";
+        case 3: return "PERSONAL";
+        case 4: return "PADSPK";
+    }
+    return "?";
+}
+
+// Abre (o reabre) el puerto con una combinacion concreta. Devuelve 1 si abrio.
+static int audio_open_with(int type, int user, int param) {
+    if (!ao_open) return 0;
+
+    if (g_port >= 0 && ao_close) { ao_close(g_port); g_port = -1; }
+
+    unsigned nch = param_nch(param);
+    g_open_rc = ao_open(user, type, 0, GRAIN, RATE, (uint32_t)param);
+    L("sceAudioOutOpen(user=%#x, type=%d %s, param=%d, %u ch) -> %d (%#x)",
+      (unsigned)user, type, type_name(type), param, nch, g_open_rc, (unsigned)g_open_rc);
+    if (g_open_rc < 0) return 0;
+
+    g_port     = g_open_rc;
+    g_p_type   = type;
+    g_p_user   = user;
+    g_p_param  = param;
+    g_nch_real = (int)nch;
+
+    if (ao_setvol) {
+        int vol[8];
+        for (unsigned i = 0; i < 8; i++) vol[i] = 32768;      // 0 dB
+        int flag = (int)((1u << nch) - 1u);                   // un bit por canal
+        g_vol_rc = ao_setvol(g_port, flag, vol);
+        L("  sceAudioOutSetVolume(flag=%#x, 0dB) -> %d (%#x)", flag, g_vol_rc, (unsigned)g_vol_rc);
+    }
+
+    g_cfg_rc = RC_NOINTENTADO;
+    if (nch == 8 && ao_cfgout) {
+        g_cfg_rc = ao_cfgout(0, 0, 6, 1, 0);
+        L("  sceAudioOutExConfigureOutput(0,0,6,1,0) -> %d (%#x)", g_cfg_rc, (unsigned)g_cfg_rc);
+    }
+    return 1;
+}
+
 static int audio_open(void) {
     void *h = dlopen("libSceAudioOut.sprx", RTLD_LAZY | RTLD_GLOBAL);
     if (!h) { L("!! dlopen(libSceAudioOut.sprx) fallo"); return 0; }
@@ -270,43 +347,28 @@ static int audio_open(void) {
         L("sceAudioOutInit -> %d (%#x)", rc, (unsigned)rc);
     }
 
-    // param 2 = S16 de 8 canales, segun PS5-Audio-Passthrough-Research.
-    g_open_rc = ao_open(0xFF, 0, 0, GRAIN, RATE, 2);
-    if (g_open_rc >= 0) {
-        g_port = g_open_rc;
-        g_nch_real = 8;
-        L("puerto abierto: handle=%d, 8 canales, %u Hz, grain %u", g_port, RATE, GRAIN);
-    } else {
-        L("!! sceAudioOutOpen(8ch) fallo: %#x. Pruebo estereo...", (unsigned)g_open_rc);
-        int rc2 = ao_open(0xFF, 0, 0, GRAIN, RATE, 1);
-        if (rc2 < 0) {
-            L("!! tambien fallo en estereo: %#x", (unsigned)rc2);
-            return 0;
-        }
-        g_port = rc2;
-        g_nch_real = 2;
-        L("   abrio en ESTEREO. No hay puerto de 8 canales por esta via.");
-    }
+    // El id del usuario logueado. 0xFF (sistema) abre el puerto igual, pero
+    // puede quedar en un sink que nadie mezcla hacia la salida.
+    void *u = dlopen("libSceUserService.sprx", RTLD_LAZY | RTLD_GLOBAL);
+    if (u) {
+        us_init    = (int (*)(const void *))dlsym(u, "sceUserServiceInitialize");
+        us_getuser = (int (*)(int *))dlsym(u, "sceUserServiceGetInitialUser");
+        if (us_init) us_init(NULL);
+        if (us_getuser) {
+            int uid = -1;
+            int rc = us_getuser(&uid);
+            if (rc == 0 && uid > 0) { g_user_initial = uid; L("usuario logueado: %#x", (unsigned)uid); }
+            else L("sceUserServiceGetInitialUser -> %d (%#x)", rc, (unsigned)rc);
+        } else L("!! sin sceUserServiceGetInitialUser");
+    } else L("!! dlopen(libSceUserService.sprx) fallo");
 
-    // Un puerto recien abierto puede quedar en volumen 0: sin esto hay silencio
-    // aunque sceAudioOutOutput devuelva exito.
-    if (ao_setvol) {
-        int vol[NCH];
-        for (unsigned i = 0; i < NCH; i++) vol[i] = 32768;   // SCE_AUDIO_VOLUME_0dB
-        int flag = (g_nch_real == 2) ? 0x3 : 0xFF;           // un bit por canal
-        g_vol_rc = ao_setvol(g_port, flag, vol);
-        L("sceAudioOutSetVolume(flag=%#x, 0dB) -> %d (%#x)", flag, g_vol_rc, (unsigned)g_vol_rc);
-    } else {
-        L("!! sin sceAudioOutSetVolume: si el puerto abre en volumen 0, no se oye nada");
-    }
-
-    // Pasa el HDMI a LPCM multicanal. Va DESPUES de abrir el puerto.
-    if (g_nch_real == 8 && ao_cfgout) {
-        g_cfg_rc = ao_cfgout(0, 0, 6, 1, 0);
-        L("sceAudioOutExConfigureOutput(0,0,6,1,0) -> %d (%#x)", g_cfg_rc, (unsigned)g_cfg_rc);
-    }
-
-    return g_nch_real == 8 ? 1 : 2;
+    // Orden de intentos: lo que mas chances tiene primero.
+    int user = g_user_initial > 0 ? g_user_initial : 0xFF;
+    if (audio_open_with(0, user, 2)) return 1;                 // MAIN 8ch, usuario real
+    if (user != 0xFF && audio_open_with(0, 0xFF, 2)) return 1; // MAIN 8ch, sistema
+    if (audio_open_with(0, user, 1)) return 2;                 // MAIN estereo
+    L("!! no se pudo abrir ningun puerto de audio");
+    return 0;
 }
 
 // --------------------------------------------------------------------- upmix
@@ -811,13 +873,14 @@ static void http_poll(void) {
 
     if (!strcmp(path, "/api/state")) {
         // Con margen: un JSON truncado no parsea y la pagina se queda en blanco.
-        char j[1024];
+        char j[1280];
         int jn = snprintf(j, sizeof j,
             "{\"mode\":\"%s\",\"map\":[%d,%d,%d,%d,%d,%d,%d,%d],"
             "\"g_front\":%.2f,\"g_center\":%.2f,\"g_lfe\":%.2f,"
             "\"g_rear_mid\":%.2f,\"g_rear_side\":%.2f,\"g_side\":%.2f,"
             "\"master\":%.2f,\"rear_ms\":%u,\"tone_hz\":%u,\"tone_ch\":%d,"
             "\"build\":\"%s\","
+            "\"p_type\":%d,\"p_user\":%d,\"p_param\":%d,\"uid\":%d,"
             "\"port\":%d,\"nch\":%d,\"blocks\":%lu,\"src\":\"%s\","
             "\"open_rc\":%d,\"vol_rc\":%d,\"cfg_rc\":%d,"
             "\"out_rc\":%d,\"out_err\":%lu,"
@@ -827,6 +890,7 @@ static void http_poll(void) {
             g_g_front, g_g_center, g_g_lfe, g_g_rear_mid, g_g_rear_side, g_g_side,
             g_master, g_rear_ms, g_tone_hz, g_tone_ch,
             RS_BUILD,
+            g_p_type, g_p_user, g_p_param, g_user_initial,
             g_port, g_nch_real, g_blocks, g_src,
             g_open_rc, g_vol_rc, g_cfg_rc, g_out_rc, g_out_err,
             g_peak_l, g_peak_r);
@@ -838,6 +902,27 @@ static void http_poll(void) {
     } else if (!strcmp(path, "/api/set") || !strcmp(path, "/api/tone")) {
         if (q) handle_query(q);
         respond(c, "application/json", "{\"ok\":1}", 8);
+    } else if (!strcmp(path, "/api/port")) {
+        int t = g_p_type, u = g_p_user, pa = g_p_param;
+        if (q) {
+            char *save = NULL;
+            for (char *tok = strtok_r(q, "&", &save); tok; tok = strtok_r(NULL, "&", &save)) {
+                char *eq = strchr(tok, '=');
+                if (!eq) continue;
+                *eq = 0;
+                int v = (int)strtol(eq + 1, NULL, 0);
+                if      (!strcmp(tok, "type"))  t  = v;
+                else if (!strcmp(tok, "param")) pa = v;
+                else if (!strcmp(tok, "user"))  u  = v ? v : (g_user_initial > 0 ? g_user_initial : 0xFF);
+            }
+        }
+        L("menu: reabrir puerto type=%d user=%#x param=%d", t, (unsigned)u, pa);
+        int okp = audio_open_with(t, u, pa);
+        if (!okp) L("  fallo; el puerto queda cerrado hasta que elijas otra combinacion");
+        char j[160];
+        int jn = snprintf(j, sizeof j, "{\"ok\":%d,\"open_rc\":%d,\"nch\":%d}",
+                          okp, g_open_rc, g_nch_real);
+        respond(c, "application/json", j, (size_t)jn);
     } else if (!strcmp(path, "/api/quit")) {
         static const char ok[] = "{\"ok\":1,\"quit\":1}";
         respond(c, "application/json", ok, sizeof ok - 1);
@@ -896,8 +981,15 @@ int main(void) {
         L("  instancia vieja cerrada. Sigo yo.");
     }
     find_usb();
-    if (g_usb[0]) L("USB en %s", g_usb);
-    else          L("sin USB escribible");
+    if (g_usb[0]) {
+        char up[128];
+        snprintf(up, sizeof up, "%s/radio-surround.log", g_usb);
+        g_log_usb = fopen(up, "a");
+        L("USB en %s", g_usb);
+        L("copia del log en %s %s", up, g_log_usb ? "" : "(NO se pudo abrir)");
+    } else {
+        L("sin USB escribible: el log queda solo en %s", LOG_);
+    }
 
     load_cfg();
     L("modo inicial: %s", mode_name(g_mode));
@@ -920,6 +1012,11 @@ int main(void) {
     for (;;) {
         http_poll();
 
+        // Un reopen fallido desde el menu deja el puerto cerrado: seguimos
+        // atendiendo el menu para que se pueda elegir otra combinacion, pero
+        // no se llama a sceAudioOutOutput con un handle invalido.
+        if (g_port < 0) { usleep(5000); continue; }
+
         switch (g_mode) {
             case M_PROBE: fill_tone(out);    break;
             case M_WAV:   fill_wav(out);     break;
@@ -927,9 +1024,9 @@ int main(void) {
             default:      fill_silence(out); break;
         }
 
+        // Siempre generamos 8 canales intercalados y recien aca empaquetamos
+        // a lo que el puerto realmente abrio.
         if (g_nch_real == 2) {
-            // El puerto quedo en estereo: compactar los frontales logicos a 2 canales,
-            // si no sceAudioOut lee nuestro intercalado de 8 como si fuera estereo.
             static int16_t st[GRAIN * 2];
             int pl = g_map[FL] >= 0 && g_map[FL] < (int)NCH ? g_map[FL] : 0;
             int pr = g_map[FR] >= 0 && g_map[FR] < (int)NCH ? g_map[FR] : 1;
@@ -938,6 +1035,18 @@ int main(void) {
                 st[i * 2 + 1] = out[(size_t)i * NCH + pr];
             }
             g_out_rc = ao_output(g_port, st);
+        } else if (g_nch_real == 1) {
+            // Mono (altavoz del mando): sumamos los 8 para que la sonda se oiga
+            // sea cual sea el canal elegido.
+            static int16_t mo[GRAIN];
+            for (unsigned i = 0; i < GRAIN; i++) {
+                int acc = 0;
+                for (unsigned k = 0; k < NCH; k++) acc += out[(size_t)i * NCH + k];
+                if (acc >  32767) acc =  32767;
+                if (acc < -32768) acc = -32768;
+                mo[i] = (int16_t)acc;
+            }
+            g_out_rc = ao_output(g_port, mo);
         } else {
             g_out_rc = ao_output(g_port, out);
         }

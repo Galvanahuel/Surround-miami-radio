@@ -51,6 +51,14 @@ static const char RS_PAGE[] =
 "<button id=m_idle  onclick=\"setMode('idle')\">Silencio</button>"
 "</div></fieldset>"
 
+"<fieldset><legend>Puerto de audio</legend>"
+"<p class=sub style=\"margin:0 0 10px\">Si no se oye nada en ningun parlante, el puerto "
+"abre pero nadie lo mezcla hacia la salida. Proba estas combinaciones con la sonda "
+"encendida y escucha en cada una. El altavoz del mando es la prueba que mas separa: "
+"si ahi suena, el payload puede sacar audio y lo que falla es el ruteo al HDMI.</p>"
+"<div class=chgrid id=portg></div>"
+"<p class=sub style=\"margin:10px 0 0\" id=portnow></p></fieldset>"
+
 "<fieldset><legend>Identificar parlantes</legend>"
 "<p class=sub style=\"margin:0 0 10px\">Toca un canal y escucha de que parlante sale. "
 "Volve a tocarlo para cortar el tono.</p>"
@@ -79,6 +87,11 @@ static const char RS_PAGE[] =
 "['rear_ms','Retardo (ms)',0,60,1],['master','Master',0,1.2,0.05],"
 "['tone_hz','Tono (Hz)',110,2000,10]];"
 "var tone=-1,S={};"
+// type, param, etiqueta. user 1 = usuario logueado, 0xFF = sistema.
+"var PORTS=[[0,255,2,'MAIN 8ch sistema'],[0,1,2,'MAIN 8ch usuario'],"
+"[0,1,1,'MAIN estereo usuario'],[0,255,1,'MAIN estereo sistema'],"
+"[1,1,1,'BGM estereo'],[3,1,1,'PERSONAL estereo'],"
+"[0,1,6,'MAIN 8ch STD'],[4,1,0,'Altavoz del mando']];"
 
 "function api(p){return fetch(p).then(function(r){return r.json()}).catch(function(){return null})}"
 "function setMode(m){api('/api/set?mode='+m).then(refresh)}"
@@ -90,6 +103,16 @@ static const char RS_PAGE[] =
 "w.style.display='block';setTimeout(function(){w.style.display='none'},2500)}"
 
 "function playTone(c){tone=(tone===c)?-1:c;api('/api/tone?ch='+tone).then(refresh)}"
+
+"function buildPorts(){var g=document.getElementById('portg');g.innerHTML='';"
+"PORTS.forEach(function(p){var b=document.createElement('button');"
+"b.textContent=p[3];b.style.fontSize='12px';"
+"b.onclick=function(){b.className='on';"
+"api('/api/port?type='+p[0]+'&user='+(p[1]===255?255:1)+'&param='+p[2]).then(function(r){"
+"b.className='';"
+"flash(r&&r.ok?('Abierto: '+p[3]+' ('+r.nch+' canales)'):('FALLO: '+p[3]+(r?' rc '+(r.open_rc>>>0).toString(16):'')));"
+"refresh()})};"
+"g.appendChild(b)})}"
 
 "function buildCh(){var g=document.getElementById('chg');g.innerHTML='';"
 "for(var i=0;i<8;i++){(function(i){var b=document.createElement('button');"
@@ -127,6 +150,8 @@ static const char RS_PAGE[] =
 "var v=document.getElementById('v_'+x[0]);"
 "if(r&&document.activeElement!==r){r.value=s[x[0]];v.textContent=s[x[0]]}});"
 "document.getElementById('st').textContent="
+"'puerto: tipo '+s.p_type+'  usuario '+(s.p_user===255?'sistema':('0x'+(s.p_user>>>0).toString(16)))+"
+"'  param '+s.p_param+'  (uid del sistema: '+(s.uid>0?'0x'+(s.uid>>>0).toString(16):'no detectado')+')\\n'+"
 "'build: '+s.build+'\\n'+"
 "'puerto de audio: '+s.port+'  ('+s.nch+' canales)\\n'+"
 "'bloques enviados: '+s.blocks+'\\n'+"
@@ -137,7 +162,7 @@ static const char RS_PAGE[] =
 
 "function rc(v){if(v===2147483647)return'no intentado';if(v<0)return'ERROR '+(v>>>0).toString(16);return'ok ('+v+')'}"
 
-"buildCh();buildMap();buildSliders();refresh();setInterval(refresh,700);"
+"buildPorts();buildCh();buildMap();buildSliders();refresh();setInterval(refresh,700);"
 "</script></body></html>";
 
 #endif
