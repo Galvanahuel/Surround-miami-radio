@@ -1,610 +1,187 @@
-// radio-surround: saca audio por los 8 canales del puerto de audio de la PS5,
-// para que la musica te rodee en vez de salir solo por los frontales.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Trae un MENU WEB: entra desde el navegador del celular o la PC a
-//   http://IP_DE_LA_PS5:8080
-// y cambia modo, ganancias y orden de canales EN VIVO, sin recompilar ni
-// editar archivos a mano.
+// radio-surround: la radio del auto de GTA VI por todos los parlantes.
 //
-// Modos:
-//   idle   Silencio. El menu sigue disponible.
-//   probe  Tono por el canal que elijas, para identificar que parlante es cual.
-//   wav    WAV propios (48 kHz, 16 bit, estereo) con upmix a surround.
-//   game   EXPERIMENTAL. Lee la radio del juego del mixer y la re-renderiza.
-//          El mixer produce un bloque cada 5.33 ms y un proceso externo no
-//          puede seguir ese ritmo con precision: esperar cortes.
+// Este payload NO saca audio: un proceso suelto no tiene cupo de audio
+// (VI-Patch, src/radio/svc/vi_radio_svc.c). Lo que hace es instalar dentro del
+// juego, que si lo tiene, dos piezas (mod/ingame/ingame.c):
+//   - un hook en el slot 0 de la vtable del wave player de radio que copia el
+//     estereo de la emisora sintonizada a un anillo;
+//   - un hilo propio que abre un puerto float de 8 canales y saca centro y
+//     traseros (modo "sumar": los frontales siguen siendo los del juego).
 //
-// Solo lee memoria del juego. No parchea codigo, no usa ptrace.
+// Para meter codigo en el juego sin frenarlo usa la tecnica de radio305-ps5
+// (ZackBeal, GPL-3.0): un bootstrap de un solo uso hace que el propio hilo de
+// audio del juego llame a su mmap (mod/ingame/boot.s, copiado sin cambios).
+//
+// Despues queda vigilando: cada 20 ms lee con mdbg si hay vehiculo y que emisora
+// esta sintonizada, y renueva el permiso del hook. Si este proceso muere, el hook
+// deja de capturar solo a los pocos segundos y el juego suena como siempre.
+//
+// Archivos en /data/radio-surround: config.txt (se relee en vivo), surround.log
+// y estado.txt (contadores, cada segundo).
 
 #include <sys/types.h>
-#include <sys/proc.h>
-#include <sys/user.h>
 #include <sys/sysctl.h>
+#include <sys/user.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <netinet/in.h>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <stdint.h>
-#include <stdarg.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <time.h>
-#include <errno.h>
-#include <dirent.h>
-#include <dlfcn.h>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#include <unistd.h>
 
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
-#include "http.h"
+#include "ingame/state.h"
+#include "ingame/boot_bin.h"
+#include "ingame_bin.h"
 
-// ---------------------------------------------------------------- constantes
-
+#define BUILD      __DATE__ " " __TIME__
 #define TITLE      "PPSA38500"
-
 #define DIR_       "/data/radio-surround"
 #define LOG_       DIR_ "/surround.log"
-#define CFG_       DIR_ "/surround.txt"
+#define LOG_OLD    DIR_ "/surround.prev.log"
+#define CFG_       DIR_ "/config.txt"
+#define STATUS_    DIR_ "/estado.txt"
+#define LOCK_PORT  47995
 
-#define LOCK_PORT  47994
-#define WEB_PORT   8080
+// ------------------------------------------------- GTA VI PPSA38500 01.002.001
+// Offsets relativos al modulo, del export de firmas de radio305
+// (src/game/sigs/PPSA38500-01.002.001.txt), verificados en consola por ellos.
+#define RVA_WP_VTABLE   0xA395598ull   // wave_player_vtable: slot 0 = GenerateFrame
+#define RVA_WP_GENERATE 0x6049F0ull    // wave_player_generate
+#define RVA_MIXER       0xDD42B98ull   // mixer
+#define OFF_MIXER_POOL  0x28u          // mixer.pool
+#define RVA_RADIO_MGR   0xDCEC6C0ull   // radio_mgr
+#define OFF_TUNED       0xF68u         // radio_mgr.tuned (puntero a la emisora)
+#define OFF_VEHICLE     0xF98u         // radio_mgr.vehicle
+#define OFF_RADIO_ON    0x1008u        // "radio encendida" (diag de radio305, sin firma)
+#define OFF_STATION_ID  0x8u           // emisora +0x8: u16 sound id
+#define OFF_WP_SOUND    0x34u          // wave_player.sound_id
+#define RVA_BSS_END     0xE7C54E8ull   // image.bss_end
+#define RVA_GOT_MPROT   0xA3EA9A8ull   // import.sceKernelMprotect
+#define RVA_GOT_ERROR   0xA3EA5F0ull   // import.__error
 
-// Sello de compilacion. Sirve para saber si el menu que tenes abierto lo sirve
-// el .elf que acabas de cargar o una instancia vieja que quedo viva.
-#define RS_BUILD   __DATE__ " " __TIME__
+// check.X=Y: el qword en modulo+X tiene que valer modulo+Y (vtables del juego).
+static const uint64_t k_checks[][2] = {
+    {0xa2ee5a8, 0x48fb950}, {0xa2ee5b0, 0x36e3410}, {0xa2ee5c8, 0x49014c0}, {0xa2ee5d0, 0x49014d0},
+    {0xa398c50, 0x854e9f0}, {0xa398c58, 0x2f2490},  {0xa398c60, 0xc87970},  {0xa398c78, 0x8540130},
+    {0xa3b7d20, 0x8bcdba0}, {0xa3b7d28, 0x8bcdbb0}, {0xa3b7d30, 0x8bcdbe0}, {0xa3b7d38, 0x11550},
+    {0xa331668, 0x1cb5ed0}, {0xa331670, 0x1cb5e20}, {0xa331678, 0x12d0},    {0xa331680, 0x12d0},
+    {0xa3e5c50, 0x1a19f10}, {0xa3e5c58, 0x8cf9750}, {0xa3e5c60, 0x1a1afd0}, {0xa3e5c68, 0x51dffc0},
+    {0xa3955a0, 0x83732c0}, {0xa3955a8, 0x83767f0}, {0xa3955b0, 0x8376850}, {0xa3955b8, 0x8377500},
+};
+#define NCHECKS (sizeof k_checks / sizeof k_checks[0])
 
-// RVAs del build 01.002.001, confirmados por la medicion del 20/12/2026.
-#define RVA_WP_VTABLE   0xA395598u
-#define RVA_MIXER       0xDD42B98u
-#define OFF_MIXER_POOL  0x28
-#define OFF_WP_CH       0x78
-#define OFF_WP_STATION  0x34
-#define OFF_WP_CHTAB    0x08
-#define POOL_STRIDE     0x400u
+// NIDs (sha1 del nombre + sufijo, verificados contra los de radio305)
+#define NID_MMAP          "BPE9s9vQQXo"
+#define NID_MPROTECT      "vSMAm3cxYTY"
+#define NID_ERROR         "9BcDykPmo1I"
+#define NID_PTHREAD_CREATE "6UgtwV+0zb4"
+#define NID_USLEEP        "1jfXLRVzisc"
+#define NID_AO_INIT       "JfEPXVxhFqA"
+#define NID_AO_OPEN       "ekNvsT22rsY"
+#define NID_AO_OUTPUT     "QOQtbeDqsT4"
+#define NID_AO_CLOSE      "s1--uE9mBFw"
 
-#define GRAIN      256u
-#define RATE       48000u
-#define NCH        8u
-#define STATION_NONE 0xFFFFu
+// Huecos para el bootstrap (cola del bss, como radio305) y lugares para el bloque.
+// radio305 usa los 4 primeros bloques despues del bss; nosotros los 4 siguientes,
+// asi pueden convivir.
+// Los mismos huecos que radio305 pero en orden inverso, para no pisarnos si arrancan a la vez.
+static const uint64_t k_gap_off[] = {0x1D00, 0x1B00, 0x300, 0xA00, 0x600, 0x800};
+#define NGAPS (sizeof k_gap_off / sizeof k_gap_off[0])
+#define NBLOCKS 4
+#define BLOCK_FIRST 4
 
-#define MAX_WP     32
-#define MAXDELAY   (RATE / 10)
-#define MAX_TRACKS 256
+#define LEASE_CALLS 60000u   // ~2-5 s de llamadas al slot sin renovar = dejar de capturar
 
-enum { FL, FR, CEN, LFE, RL, RR, SL, SR, NLOG };
-enum { M_IDLE, M_PROBE, M_WAV, M_GAME };
+int sceKernelGetAppInfo(pid_t pid, void *info);
 
-// ------------------------------------------------------------------- estado
+typedef struct notify_request {
+    char useless1[45];
+    char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
 
-static FILE    *g_log;
-static FILE    *g_log_usb;          // copia en el USB, si hay uno escribible
-static char     g_usb[64];
+// ---------------------------------------------------------------------- log
 
-static int      g_mode = M_PROBE;
-static int      g_map[NLOG] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+static int g_log = -1;
+static double g_t0;
 
-static double   g_g_front     = 1.00;
-static double   g_g_center    = 0.00;
-static double   g_g_lfe       = 0.00;
-static double   g_g_rear_mid  = 0.50;
-static double   g_g_rear_side = 0.45;
-static double   g_g_side      = 0.00;
-static double   g_master      = 0.90;
-static unsigned g_rear_ms     = 18;
-
-static int      g_tone_ch     = -1;     // -1 = sin tono
-static unsigned g_tone_hz     = 440;
-
-static unsigned long g_scan_back = 256ul << 20;
-static unsigned long g_scan_fwd  = 256ul << 20;
-
-// Telemetria para el menu
-static unsigned long g_blocks;
-static char     g_src[96] = "nada";
-static double   g_peak_l, g_peak_r;
-static int      g_nch_real = 8;
-
-// libSceAudioOut resuelta en runtime
-static int (*ao_init)(void);
-static int (*ao_open)(int, int, int, uint32_t, uint32_t, uint32_t);
-static int (*ao_output)(int, const void *);
-static int (*ao_close)(int);
-static int (*ao_setvol)(int, int, const int *);
-static int (*ao_cfgout)(int, int, int, int, int);
-static int   g_port = -1;
-
-// libSceUserService: 0xFF es el usuario SISTEMA. Un puerto del usuario sistema
-// puede abrirse y clockearse sin que nadie lo mezcle hacia el HDMI. Para probar
-// con el usuario real logueado hace falta su id.
-static int (*us_init)(const void *);
-static int (*us_getuser)(int *);
-static int   g_user_initial = -1;
-
-// Combinacion del puerto, cambiable desde el menu para barrer el espacio.
-// type:  0 MAIN, 1 BGM, 2 VOICE, 3 PERSONAL, 4 PADSPK (altavoz del mando)
-// param: 0 S16 mono, 1 S16 estereo, 2 S16 8ch, 6 S16 8ch STD
-static int   g_p_type  = 0;
-static int   g_p_user  = 0xFF;
-static int   g_p_param = 2;
-
-// Medido en consola: tras un sceAudioOutClose, este proceso NO vuelve a abrir
-// ningun puerto (0x80260011 en todas las combinaciones, incluida la que acababa
-// de funcionar). O sea: una sola apertura exitosa por vida del proceso. Por eso
-// la combinacion se ELIGE PARA EL PROXIMO ARRANQUE y no se reabre en caliente.
-static int   g_next_type  = -1;        // -1 = sin preferencia guardada
-static int   g_next_user  = -1;
-static int   g_next_param = -1;
-
-// Diagnostico de la salida: sin esto, un fallo de sceAudioOut es silencioso
-// y no hay forma de distinguirlo de "el puerto anda pero no se oye".
-#define RC_NOINTENTADO 0x7FFFFFFF    // no puede ser ni handle ni error
-static int      g_open_rc  = RC_NOINTENTADO;   // rc del intento de 8 canales
-static int      g_vol_rc   = RC_NOINTENTADO;
-static int      g_cfg_rc   = RC_NOINTENTADO;
-static int      g_out_rc   = RC_NOINTENTADO;   // rc del ultimo sceAudioOutOutput
-static unsigned long g_out_err;                // bloques que fallaron
-
-static float    g_dl_mid[MAXDELAY], g_dl_side[MAXDELAY];
-static unsigned g_dl_w;
-static double   g_tone_ph;
-
-static int      g_srv = -1;             // socket del menu web
-
-// juego
-static pid_t    g_pid;
-static intptr_t g_base, g_pool, g_vtable_va, g_wp_cur;
-static uint16_t g_bi[2];
-static intptr_t g_wp[MAX_WP];
-static int      g_nwp;
-
-// wav
-static char     g_tracks[MAX_TRACKS][256];
-static int      g_ntracks, g_track;
-static FILE    *g_wav;
-static uint32_t g_wav_left;
-
-// -------------------------------------------------------------------- utiles
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 
 static void L(const char *fmt, ...) {
-    va_list ap;
-    if (g_log) {
-        va_start(ap, fmt);
-        vfprintf(g_log, fmt, ap); fputc('\n', g_log); fflush(g_log);
-        va_end(ap);
-    }
-    // El log del USB se escribe en paralelo, no se "copia al final": el payload
-    // no termina nunca, asi que una copia al salir no llegaba a existir.
-    if (g_log_usb) {
-        va_start(ap, fmt);
-        vfprintf(g_log_usb, fmt, ap); fputc('\n', g_log_usb); fflush(g_log_usb);
-        va_end(ap);
-    }
+    char buf[600];
+    int n = snprintf(buf, sizeof buf, "[%9.3f] ", now_s() - g_t0);
+    va_list a;
+    va_start(a, fmt);
+    n += vsnprintf(buf + n, sizeof buf - n - 1, fmt, a);
+    va_end(a);
+    if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
+    buf[n++] = '\n';
+    if (g_log >= 0) write(g_log, buf, n);
 }
 
-// Seno y valor absoluto propios: el SDK no trae libm separada y enlazar -lm
-// falla. Para un tono de prueba y para medir picos, esto sobra.
-// Bhaskara I: error maximo ~0.0016, inaudible en un tono.
-static double rs_abs(double x) { return x < 0 ? -x : x; }
-
-static double rs_sin(double x) {
-    while (x >  M_PI) x -= 2.0 * M_PI;
-    while (x < -M_PI) x += 2.0 * M_PI;
-    int neg = x < 0;
-    if (neg) x = -x;                       // sin(-x) = -sin(x)
-    double t = x * (M_PI - x);
-    double v = (16.0 * t) / (5.0 * M_PI * M_PI - 4.0 * t);
-    return neg ? -v : v;
+static void notify(const char *fmt, ...) {
+    notify_request_t req;
+    memset(&req, 0, sizeof req);
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(req.message, sizeof req.message, fmt, a);
+    va_end(a);
+    sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
+    L("aviso: %s", req.message);
 }
 
-static double clampd(double v, double lo, double hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
+static void sleep_s(double s) { usleep((useconds_t)(s * 1e6)); }
 
-// Devuelve 1 si tomamos el lock, 0 si ya hay otra instancia viva.
-// Quitar el USB no mata el proceso: el .elf ya esta en memoria. Suspender la
-// consola tampoco. Asi que una instancia vieja sobrevive y se queda con el
-// puerto de audio Y con el menu web, y la nueva no llega ni a arrancar.
-static int g_lock = -1;
+// ------------------------------------------------------------ memoria del juego
 
-static int take_lock(void) {
-    if (g_lock >= 0) return 1;
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 1;                       // sin socket no podemos arbitrar
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port   = htons(LOCK_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return 0; }
-    listen(s, 1);
-    g_lock = s;                                // queda abierto a proposito
-    return 1;
-}
+static pid_t g_pid = -1;
+static uint64_t g_base;
 
-// Le pide por HTTP a la instancia vieja que se cierre sola.
-static int ask_old_to_quit(void) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 0;
-    struct timeval tv = { 2, 0 };
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port   = htons(WEB_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return 0; }
-
-    static const char req[] =
-        "GET /api/quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    if (send(s, req, sizeof req - 1, 0) <= 0) { close(s); return 0; }
-
-    char buf[256];
-    ssize_t n = recv(s, buf, sizeof buf - 1, 0);
-    close(s);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "\"quit\"") != NULL;   // un build viejo no conoce /api/quit
-}
-
-static void find_usb(void) {
-    const char *pats[] = { "/mnt/usb%d", "/mnt/ext%d", "/mnt/usb_%d" };
-    g_usb[0] = 0;
-    for (size_t p = 0; p < sizeof pats / sizeof pats[0]; p++)
-        for (int i = 0; i < 8; i++) {
-            char dir[64], probe[128];
-            snprintf(dir, sizeof dir, pats[p], i);
-            snprintf(probe, sizeof probe, "%s/.rs-probe", dir);
-            FILE *f = fopen(probe, "w");
-            if (f) { fclose(f); remove(probe); snprintf(g_usb, sizeof g_usb, "%s", dir); return; }
-        }
-}
-
-static const char *mode_name(int m) {
-    switch (m) {
-        case M_IDLE:  return "idle";
-        case M_PROBE: return "probe";
-        case M_WAV:   return "wav";
-        case M_GAME:  return "game";
-    }
-    return "?";
-}
-
-// ---------------------------------------------------------------- salida 8ch
-
-static unsigned param_nch(int param) {
-    switch (param) {
-        case 0: case 3: return 1;          // mono
-        case 1: case 4: return 2;          // estereo
-        default:        return 8;          // 2, 5, 6, 7 -> 8 canales
-    }
-}
-
-static const char *type_name(int t) {
-    switch (t) {
-        case 0: return "MAIN";
-        case 1: return "BGM";
-        case 2: return "VOICE";
-        case 3: return "PERSONAL";
-        case 4: return "PADSPK";
-    }
-    return "?";
-}
-
-// Abre (o reabre) el puerto con una combinacion concreta. Devuelve 1 si abrio.
-static int audio_open_with(int type, int user, int param) {
-    if (!ao_open) return 0;
-
-    // Ojo: aca NO se cierra un puerto previo. Cerrarlo deja al proceso sin poder
-    // abrir ninguno otra vez. audio_open_with solo se llama en el arranque,
-    // cuando todavia no hay puerto, o despues de un intento fallido (que no
-    // consume el cupo).
-    if (g_port >= 0) {
-        L("!! audio_open_with con un puerto ya abierto (%d): no lo toco", g_port);
-        return 1;
-    }
-
-    unsigned nch = param_nch(param);
-    g_open_rc = ao_open(user, type, 0, GRAIN, RATE, (uint32_t)param);
-    L("sceAudioOutOpen(user=%#x, type=%d %s, param=%d, %u ch) -> %d (%#x)",
-      (unsigned)user, type, type_name(type), param, nch, g_open_rc, (unsigned)g_open_rc);
-    if (g_open_rc < 0) return 0;
-
-    g_port     = g_open_rc;
-    g_p_type   = type;
-    g_p_user   = user;
-    g_p_param  = param;
-    g_nch_real = (int)nch;
-
-    if (ao_setvol) {
-        int vol[8];
-        for (unsigned i = 0; i < 8; i++) vol[i] = 32768;      // 0 dB
-        int flag = (int)((1u << nch) - 1u);                   // un bit por canal
-        g_vol_rc = ao_setvol(g_port, flag, vol);
-        L("  sceAudioOutSetVolume(flag=%#x, 0dB) -> %d (%#x)", flag, g_vol_rc, (unsigned)g_vol_rc);
-    }
-
-    g_cfg_rc = RC_NOINTENTADO;
-    if (nch == 8 && ao_cfgout) {
-        g_cfg_rc = ao_cfgout(0, 0, 6, 1, 0);
-        L("  sceAudioOutExConfigureOutput(0,0,6,1,0) -> %d (%#x)", g_cfg_rc, (unsigned)g_cfg_rc);
-    }
-    return 1;
-}
-
-static int audio_open(void) {
-    void *h = dlopen("libSceAudioOut.sprx", RTLD_LAZY | RTLD_GLOBAL);
-    if (!h) { L("!! dlopen(libSceAudioOut.sprx) fallo"); return 0; }
-
-    ao_init   = (int (*)(void))dlsym(h, "sceAudioOutInit");
-    ao_open   = (int (*)(int,int,int,uint32_t,uint32_t,uint32_t))dlsym(h, "sceAudioOutOpen");
-    ao_output = (int (*)(int, const void *))dlsym(h, "sceAudioOutOutput");
-    ao_close  = (int (*)(int))dlsym(h, "sceAudioOutClose");
-    ao_setvol = (int (*)(int, int, const int *))dlsym(h, "sceAudioOutSetVolume");
-    ao_cfgout = (int (*)(int,int,int,int,int))dlsym(h, "sceAudioOutExConfigureOutput");
-    if (!ao_open || !ao_output) { L("!! no se resolvieron sceAudioOutOpen/Output"); return 0; }
-
-    L("simbolos: Init=%s SetVolume=%s ExConfigureOutput=%s",
-      ao_init ? "si" : "NO", ao_setvol ? "si" : "NO", ao_cfgout ? "si" : "NO");
-
-    if (ao_init) {
-        int rc = ao_init();
-        L("sceAudioOutInit -> %d (%#x)", rc, (unsigned)rc);
-    }
-
-    // El id del usuario logueado. 0xFF (sistema) abre el puerto igual, pero
-    // puede quedar en un sink que nadie mezcla hacia la salida.
-    void *u = dlopen("libSceUserService.sprx", RTLD_LAZY | RTLD_GLOBAL);
-    if (u) {
-        us_init    = (int (*)(const void *))dlsym(u, "sceUserServiceInitialize");
-        us_getuser = (int (*)(int *))dlsym(u, "sceUserServiceGetInitialUser");
-
-        // El parametro es una struct con la prioridad del hilo interno. Pasarle
-        // NULL no inicializa nada, y por eso GetInitialUser devolvia 0x80940004.
-        if (us_init) {
-            struct { int32_t priority; } prm = { 700 };   // SCE_KERNEL_PRIO_FIFO_DEFAULT
-            int rc = us_init(&prm);
-            L("sceUserServiceInitialize(prio=700) -> %d (%#x)", rc, (unsigned)rc);
-            if (rc != 0) {
-                rc = us_init(NULL);
-                L("sceUserServiceInitialize(NULL) -> %d (%#x)", rc, (unsigned)rc);
-            }
-        } else L("!! sin sceUserServiceInitialize");
-
-        if (us_getuser) {
-            int uid = -1;
-            int rc = us_getuser(&uid);
-            if (rc == 0 && uid > 0) { g_user_initial = uid; L("usuario logueado: %#x", (unsigned)uid); }
-            else L("sceUserServiceGetInitialUser -> %d (%#x), uid=%#x", rc, (unsigned)rc, (unsigned)uid);
-        } else L("!! sin sceUserServiceGetInitialUser");
-    } else L("!! dlopen(libSceUserService.sprx) fallo");
-
-    int user = g_user_initial > 0 ? g_user_initial : 0xFF;
-
-    // 1) La combinacion elegida desde el menu en la corrida anterior. Un intento
-    //    fallido no consume el cupo, asi que probarla primero no cuesta nada.
-    if (g_next_type >= 0) {
-        int u = g_next_user == 0 ? user : g_next_user;
-        L("probando la combinacion elegida en el menu: type=%d user=%#x param=%d",
-          g_next_type, (unsigned)u, g_next_param);
-        if (audio_open_with(g_next_type, u, g_next_param))
-            return g_nch_real == 8 ? 1 : 2;
-        L("  no abrio; sigo con la escalera por defecto");
-    }
-
-    // 2) Escalera por defecto, de mas a menos canales.
-    if (audio_open_with(0, 0xFF, 2)) return 1;                  // MAIN 8ch sistema
-    if (user != 0xFF && audio_open_with(0, user, 2)) return 1;   // MAIN 8ch usuario
-    if (audio_open_with(0, 0xFF, 6)) return 1;                  // MAIN 8ch STD
-    if (audio_open_with(0, 0xFF, 1)) return 2;                  // MAIN estereo sistema
-    if (user != 0xFF && audio_open_with(0, user, 1)) return 2;   // MAIN estereo usuario
-    L("!! no se pudo abrir ningun puerto de audio");
-    return 0;
-}
-
-// --------------------------------------------------------------------- upmix
-
-static void upmix_block(const float *l, const float *r, int16_t *out, unsigned n) {
-    unsigned d = (g_rear_ms * RATE) / 1000u;
-    if (d >= MAXDELAY) d = MAXDELAY - 1;
-
-    double pl = 0, pr = 0;
-
-    for (unsigned i = 0; i < n; i++) {
-        double L_ = l[i], R_ = r[i];
-        if (rs_abs(L_) > pl) pl = rs_abs(L_);
-        if (rs_abs(R_) > pr) pr = rs_abs(R_);
-
-        double mid = (L_ + R_) * 0.5, side = (L_ - R_) * 0.5;
-
-        g_dl_mid[g_dl_w]  = (float)mid;
-        g_dl_side[g_dl_w] = (float)side;
-        unsigned rp = (g_dl_w + MAXDELAY - d) % MAXDELAY;
-        double dmid = g_dl_mid[rp], dside = g_dl_side[rp];
-        g_dl_w = (g_dl_w + 1) % MAXDELAY;
-
-        double ch[NLOG];
-        ch[FL]  = L_ * g_g_front;
-        ch[FR]  = R_ * g_g_front;
-        ch[CEN] = mid * g_g_center;
-        ch[LFE] = mid * g_g_lfe;
-        ch[RL]  = dmid * g_g_rear_mid + dside * g_g_rear_side;
-        ch[RR]  = dmid * g_g_rear_mid - dside * g_g_rear_side;
-        ch[SL]  = ch[RL] * g_g_side;
-        ch[SR]  = ch[RR] * g_g_side;
-
-        int16_t *f = out + (size_t)i * NCH;
-        for (unsigned k = 0; k < NCH; k++) f[k] = 0;
-        for (int lg = 0; lg < NLOG; lg++) {
-            int ph = g_map[lg];
-            if (ph < 0 || ph >= (int)NCH) continue;
-            f[ph] = (int16_t)(clampd(ch[lg] * g_master, -1.0, 1.0) * 32767.0);
-        }
-    }
-    g_peak_l = pl;
-    g_peak_r = pr;
-}
-
-// --------------------------------------------------------------- fuentes
-
-static void fill_silence(int16_t *out) {
-    memset(out, 0, (size_t)GRAIN * NCH * sizeof(int16_t));
-    g_peak_l = g_peak_r = 0;
-    snprintf(g_src, sizeof g_src, "silencio");
-}
-
-static void fill_tone(int16_t *out) {
-    int c = g_tone_ch;
-    if (c < 0 || c >= (int)NCH) { fill_silence(out); snprintf(g_src, sizeof g_src, "sonda en pausa"); return; }
-
-    // Con el puerto en estereo, la compactacion de abajo solo mira los fisicos
-    // 0 y 1: un tono en el canal 4 se perderia y pareceria que no anda nada.
-    if (g_nch_real == 2) {
-        double st = 2.0 * M_PI * (double)g_tone_hz / (double)RATE;
-        for (unsigned i = 0; i < GRAIN; i++) {
-            int16_t v = (int16_t)(rs_sin(g_tone_ph) * 0.35 * 32767.0);
-            g_tone_ph += st;
-            if (g_tone_ph > 2.0 * M_PI) g_tone_ph -= 2.0 * M_PI;
-            int16_t *f = out + (size_t)i * NCH;
-            for (unsigned k = 0; k < NCH; k++) f[k] = 0;
-            f[g_map[FL] >= 0 ? g_map[FL] : 0] = v;
-            f[g_map[FR] >= 0 ? g_map[FR] : 1] = v;
-        }
-        g_peak_l = g_peak_r = 0.35;
-        snprintf(g_src, sizeof g_src, "tono %u Hz (puerto en ESTEREO: sale por los dos frontales)", g_tone_hz);
-        return;
-    }
-
-    double step = 2.0 * M_PI * (double)g_tone_hz / (double)RATE;
-    for (unsigned i = 0; i < GRAIN; i++) {
-        int16_t v = (int16_t)(rs_sin(g_tone_ph) * 0.35 * 32767.0);
-        g_tone_ph += step;
-        if (g_tone_ph > 2.0 * M_PI) g_tone_ph -= 2.0 * M_PI;
-        int16_t *f = out + (size_t)i * NCH;
-        for (unsigned k = 0; k < NCH; k++) f[k] = 0;
-        f[c] = v;
-    }
-    g_peak_l = g_peak_r = 0.35;
-    snprintf(g_src, sizeof g_src, "tono %u Hz por canal fisico %d", g_tone_hz, c);
-}
-
-// --- WAV (48 kHz, 16 bit, estereo, PCM) ---
-
-static void scan_tracks(void) {
-    g_ntracks = 0;
-    g_track = 0;
-    char d1[96];
-    const char *roots[2];
-    int nr = 0;
-    if (g_usb[0]) { snprintf(d1, sizeof d1, "%s/surround", g_usb); roots[nr++] = d1; }
-    roots[nr++] = DIR_ "/music";
-
-    for (int r = 0; r < nr && g_ntracks < MAX_TRACKS; r++) {
-        DIR *d = opendir(roots[r]);
-        if (!d) continue;
-        struct dirent *e;
-        while ((e = readdir(d)) && g_ntracks < MAX_TRACKS) {
-            size_t ln = strlen(e->d_name);
-            if (ln < 5 || strcasecmp(e->d_name + ln - 4, ".wav")) continue;
-            snprintf(g_tracks[g_ntracks], sizeof g_tracks[0], "%s/%s", roots[r], e->d_name);
-            g_ntracks++;
-        }
-        closedir(d);
-    }
-    L("WAV encontrados: %d", g_ntracks);
-}
-
-static int wav_open_next(void) {
-    if (g_wav) { fclose(g_wav); g_wav = NULL; }
-    if (g_ntracks == 0) return 0;
-
-    for (int tries = 0; tries < g_ntracks; tries++) {
-        const char *path = g_tracks[g_track];
-        g_track = (g_track + 1) % g_ntracks;
-
-        FILE *f = fopen(path, "rb");
-        if (!f) continue;
-        char riff[12];
-        if (fread(riff, 1, 12, f) != 12 || memcmp(riff, "RIFF", 4) || memcmp(riff + 8, "WAVE", 4)) {
-            fclose(f); continue;
-        }
-        uint16_t ch = 0, bits = 0; uint32_t rate = 0; int ok = 0;
-        for (;;) {
-            char id[4]; uint32_t sz;
-            if (fread(id, 1, 4, f) != 4 || fread(&sz, 4, 1, f) != 1) break;
-            if (!memcmp(id, "fmt ", 4)) {
-                uint8_t fmt[16];
-                if (sz < 16 || fread(fmt, 1, 16, f) != 16) break;
-                memcpy(&ch, fmt + 2, 2); memcpy(&rate, fmt + 4, 4); memcpy(&bits, fmt + 14, 2);
-                if (sz > 16) fseek(f, (long)(sz - 16), SEEK_CUR);
-            } else if (!memcmp(id, "data", 4)) {
-                if (ch == 2 && bits == 16 && rate == RATE) { g_wav_left = sz; ok = 1; }
-                else L("  saltado (%u Hz/%u bit/%u ch): %s", rate, bits, ch, path);
-                break;
-            } else {
-                fseek(f, (long)((sz + 1) & ~1u), SEEK_CUR);
-            }
-        }
-        if (ok) { g_wav = f; snprintf(g_src, sizeof g_src, "wav: %s", path); L("reproduciendo %s", path); return 1; }
-        fclose(f);
-    }
-    return 0;
-}
-
-static void fill_wav(int16_t *out) {
-    static int16_t pcm[GRAIN * 2];
-    static float fl[GRAIN], fr[GRAIN];
-
-    if (!g_wav && !wav_open_next()) {
-        fill_silence(out);
-        snprintf(g_src, sizeof g_src, "sin WAV de 48kHz/16bit/estereo");
-        return;
-    }
-
-    size_t want = sizeof pcm;
-    if (want > g_wav_left) want = g_wav_left;
-    size_t got = want ? fread(pcm, 1, want, g_wav) : 0;
-    if (got == 0) { fclose(g_wav); g_wav = NULL; fill_silence(out); return; }
-    g_wav_left -= (uint32_t)got;
-
-    unsigned frames = (unsigned)(got / 4);
-    for (unsigned i = 0; i < frames; i++) {
-        fl[i] = pcm[i * 2]     / 32768.0f;
-        fr[i] = pcm[i * 2 + 1] / 32768.0f;
-    }
-    for (unsigned i = frames; i < GRAIN; i++) { fl[i] = 0; fr[i] = 0; }
-    upmix_block(fl, fr, out, GRAIN);
-}
-
-// --- radio del juego ---
-
-static int rd(intptr_t va, void *dst, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    size_t off = 0;
-    while (off < n) {
-        intptr_t a = va + off;
-        size_t k = n - off, tp = 4096 - (size_t)(a & 4095);
-        if (k > tp) k = tp;
-        if (mdbg_copyout(g_pid, a, d + off, k) != 0 &&
-            kernel_proc_copyout(g_pid, a, d + off, k) != 0) return 0;
+// mdbg primero, despues el camino del SDK. Nunca un rango que cruce una pagina
+// de 4 KiB (radio305: el fallback del SDK se pasa del buffer si no).
+static int rd(uint64_t va, void *dst, size_t n) {
+    uint8_t *d = dst;
+    for (size_t off = 0; off < n;) {
+        uint64_t a = va + off;
+        size_t k = n - off, room = 4096 - (a & 4095);
+        if (k > room) k = room;
+        if (mdbg_copyout(g_pid, a, d + off, k) != 0 && kernel_proc_copyout(g_pid, (intptr_t)a, d + off, k) != 0)
+            return 0;
         off += k;
     }
     return 1;
 }
-static int rd64(intptr_t va, uint64_t *o) { return rd(va, o, 8); }
-static int rd16(intptr_t va, uint16_t *o) { return rd(va, o, 2); }
-
-int sceKernelGetAppInfo(pid_t pid, void *info);
+static int wr(uint64_t va, const void *src, size_t n) {
+    const uint8_t *s = src;
+    for (size_t off = 0; off < n;) {
+        uint64_t a = va + off;
+        size_t k = n - off, room = 4096 - (a & 4095);
+        if (k > room) k = room;
+        if (mdbg_copyin(g_pid, s + off, a, k) != 0 && kernel_proc_copyin(g_pid, s + off, (intptr_t)a, k) != 0)
+            return 0;
+        off += k;
+    }
+    return 1;
+}
+static int rd64(uint64_t va, uint64_t *o) { return rd(va, o, 8); }
 
 static int title_of(pid_t pid, char *out) {
     uint8_t info[0x100];
@@ -612,26 +189,27 @@ static int title_of(pid_t pid, char *out) {
     if (sceKernelGetAppInfo(pid, info) != 0) return 0;
     for (size_t i = 0; i + 9 <= sizeof info; i++) {
         int ok = 1;
-        for (int k = 0; k < 4; k++) if (info[i+k] < 'A' || info[i+k] > 'Z') { ok = 0; break; }
+        for (int k = 0; k < 4 && ok; k++) ok = info[i + k] >= 'A' && info[i + k] <= 'Z';
+        for (int k = 4; k < 9 && ok; k++) ok = info[i + k] >= '0' && info[i + k] <= '9';
         if (!ok) continue;
-        for (int k = 4; k < 9; k++) if (info[i+k] < '0' || info[i+k] > '9') { ok = 0; break; }
-        if (!ok) continue;
-        memcpy(out, info + i, 9); out[9] = 0; return 1;
+        memcpy(out, info + i, 9);
+        out[9] = 0;
+        return 1;
     }
     return 0;
 }
 
 static pid_t find_game(void) {
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t sz = 0;
     if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return -1;
     uint8_t *buf = malloc(sz);
     if (!buf) return -1;
     if (sysctl(mib, 4, buf, &sz, NULL, 0) != 0) { free(buf); return -1; }
     pid_t found = -1;
-    for (size_t off = 0; off < sz; ) {
+    for (size_t off = 0; off < sz;) {
         struct kinfo_proc *ki = (struct kinfo_proc *)(buf + off);
-        if (ki->ki_structsize == 0) break;
+        if (ki->ki_structsize <= 0) break;
         off += ki->ki_structsize;
         if (ki->ki_pid <= 0 || strncmp(ki->ki_comm, "eboot.bin", 9)) continue;
         char tid[16];
@@ -641,505 +219,615 @@ static pid_t find_game(void) {
     return found;
 }
 
-static int game_setup(void) {
-    g_pid = find_game();
-    if (g_pid <= 0) { snprintf(g_src, sizeof g_src, "juego no corriendo"); return 0; }
-
-    uint32_t h = 0;
-    if (kernel_dynlib_handle(g_pid, "eboot.bin", &h) != 0) return 0;
-    g_base = kernel_dynlib_mapbase_addr(g_pid, h);
-    if (!g_base) return 0;
-    g_vtable_va = g_base + RVA_WP_VTABLE;
-
-    uint64_t mixer = 0, pool = 0;
-    if (!rd64(g_base + RVA_MIXER, &mixer) || !mixer) return 0;
-    if (!rd64((intptr_t)mixer + OFF_MIXER_POOL, &pool) || !pool) return 0;
-    g_pool = (intptr_t)pool;
-    return 1;
-}
-
-// Busca el wave player de radio: 2 canales y estacion != 0xffff.
-static int find_radio_wp(void) {
-    intptr_t lo = g_pool > (intptr_t)g_scan_back ? g_pool - (intptr_t)g_scan_back : 0x10000;
-    intptr_t hi = g_pool + (intptr_t)g_scan_fwd;
-
-    enum { CHK = 1u << 20 };
-    uint8_t *buf = malloc(CHK);
-    if (!buf) return 0;
-    g_nwp = 0;
-    for (intptr_t a = lo; a < hi && g_nwp < MAX_WP; a += CHK) {
-        size_t n = (size_t)((hi - a) < (intptr_t)CHK ? (hi - a) : (intptr_t)CHK);
-        if (!rd(a, buf, n)) continue;
-        for (size_t i = 0; i + 8 <= n; i += 8) {
-            uint64_t q; memcpy(&q, buf + i, 8);
-            if (q == (uint64_t)g_vtable_va && g_nwp < MAX_WP) g_wp[g_nwp++] = a + (intptr_t)i;
-        }
-    }
-    free(buf);
-
-    for (int i = 0; i < g_nwp; i++) {
-        uint16_t ch = 0, st = 0;
-        if (!rd16(g_wp[i] + OFF_WP_CH, &ch) || ch != 2) continue;
-        if (!rd16(g_wp[i] + OFF_WP_STATION, &st) || st == STATION_NONE) continue;
-        if (!rd16(g_wp[i] + OFF_WP_CHTAB, &g_bi[0])) continue;
-        if (!rd16(g_wp[i] + OFF_WP_CHTAB + 2, &g_bi[1])) continue;
-        g_wp_cur = g_wp[i];
-        L("radio @ %#lx: estacion %u, buffers %u/%u",
-          (unsigned long)g_wp_cur, st, g_bi[0], g_bi[1]);
-        return 1;
+static uint64_t lib_sym(const char *const *libs, const char *nid) {
+    for (int i = 0; libs[i]; i++) {
+        uint32_t h = 0;
+        if (kernel_dynlib_handle(g_pid, libs[i], &h) == 0) return (uint64_t)kernel_dynlib_resolve(g_pid, h, nid);
     }
     return 0;
 }
+static const char *const k_libkernel[] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx", NULL};
+static const char *const k_libaudio[] = {"libSceAudioOut.sprx", NULL};
 
-static void fill_game(int16_t *out) {
-    static float fl[GRAIN], fr[GRAIN];
-    static unsigned retry;
+// ------------------------------------------------------------------- config
 
-    if (!g_pool && !game_setup()) { fill_silence(out); return; }
+struct cfg {
+    uint32_t mode, chime_ms, delay_ms, latency_ms, need_radio_on, off;
+    float master, gain[RS_NCH];
+    uint32_t map[RS_NCH];
+};
+static struct cfg g_cfg;
+static time_t g_cfg_mtime;
 
-    // Validar que la instancia siga siendo la misma radio (los objetos se reciclan)
-    int ok = 0;
-    if (g_wp_cur) {
-        uint64_t q = 0; uint16_t ch = 0, st = 0;
-        ok = rd64(g_wp_cur, &q) && q == (uint64_t)g_vtable_va &&
-             rd16(g_wp_cur + OFF_WP_CH, &ch) && ch == 2 &&
-             rd16(g_wp_cur + OFF_WP_STATION, &st) && st != STATION_NONE;
-        if (ok) snprintf(g_src, sizeof g_src, "radio del juego, estacion %u", st);
-    }
-    if (!ok) {
-        g_wp_cur = 0;
-        if (++retry > 100) {            // ~0.5 s entre barridos
-            retry = 0;
-            if (!game_setup() || !find_radio_wp())
-                snprintf(g_src, sizeof g_src, "radio no activa (entra a un vehiculo)");
+static const char k_default_cfg[] =
+    "# radio-surround: se relee solo cada 2 segundos, se puede editar por FTP.\n"
+    "\n"
+    "# sumar: el juego saca los frontales (con su volumen, pausa y ducking) y el\n"
+    "#        mod agrega centro y traseros.\n"
+    "# reemplazar: se silencia la radio del juego y el mod saca los 6 canales.\n"
+    "modo=sumar\n"
+    "\n"
+    "volumen=0.8\n"
+    "frontales=1.0\n"
+    "centro=0.8\n"
+    "lfe=0.0\n"
+    "laterales=0.9\n"
+    "traseros=0.9\n"
+    "\n"
+    "# Retardo de los traseros respecto del original (efecto Haas). Si el sonido\n"
+    "# parece venir de atras, subilo; si se oye eco, bajalo.\n"
+    "retardo_ms=15\n"
+    "# Audio que se junta antes de empezar a sonar (si hay cortes, subilo).\n"
+    "latencia_ms=21\n"
+    "\n"
+    "# Tono de prueba por los traseros al abrir el puerto (0 = sin tono).\n"
+    "tono_ms=400\n"
+    "\n"
+    "# Canal logico -> indice fisico. Orden: FL,FR,C,LFE,SL,SR,BL,BR\n"
+    "# (el mismo de la app Surround Test).\n"
+    "mapa=0,1,2,3,4,5,6,7\n"
+    "\n"
+    "# 1 = solo con la radio encendida segun radio_mgr+0x1008 (dato sin confirmar).\n"
+    "exigir_radio=0\n"
+    "\n"
+    "# 1 = apagar el mod (el juego vuelve a sonar normal).\n"
+    "apagar=0\n";
+
+static void cfg_defaults(struct cfg *c) {
+    memset(c, 0, sizeof *c);
+    c->mode = RS_MODE_SUMAR;
+    c->chime_ms = 400, c->delay_ms = 15, c->latency_ms = 21;
+    c->master = 0.8f;
+    const float g[RS_NCH] = {1.0f, 1.0f, 0.8f, 0.0f, 0.9f, 0.9f, 0.9f, 0.9f};
+    for (unsigned k = 0; k < RS_NCH; k++) c->gain[k] = g[k], c->map[k] = k;
+}
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void cfg_parse(struct cfg *c, char *text) {
+    for (char *line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line == '#' || !*line) continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const char *k = line, *v = eq + 1;
+        float f = (float)atof(v);
+        if (!strcmp(k, "modo")) c->mode = !strncasecmp(v, "reemplazar", 10) ? RS_MODE_REEMPLAZAR : RS_MODE_SUMAR;
+        else if (!strcmp(k, "volumen")) c->master = clampf(f, 0, 2);
+        else if (!strcmp(k, "frontales")) c->gain[RS_FL] = c->gain[RS_FR] = clampf(f, 0, 2);
+        else if (!strcmp(k, "centro")) c->gain[RS_C] = clampf(f, 0, 2);
+        else if (!strcmp(k, "lfe")) c->gain[RS_LFE] = clampf(f, 0, 2);
+        else if (!strcmp(k, "laterales")) c->gain[RS_SL] = c->gain[RS_SR] = clampf(f, 0, 2);
+        else if (!strcmp(k, "traseros")) c->gain[RS_BL] = c->gain[RS_BR] = clampf(f, 0, 2);
+        else if (!strcmp(k, "retardo_ms")) c->delay_ms = (uint32_t)clampf(f, 0, 70);
+        else if (!strcmp(k, "latencia_ms")) c->latency_ms = (uint32_t)clampf(f, 6, 80);
+        else if (!strcmp(k, "tono_ms")) c->chime_ms = (uint32_t)clampf(f, 0, 3000);
+        else if (!strcmp(k, "exigir_radio")) c->need_radio_on = atoi(v) != 0;
+        else if (!strcmp(k, "apagar")) c->off = atoi(v) != 0;
+        else if (!strcmp(k, "mapa")) {
+            uint32_t m[RS_NCH];
+            unsigned n = 0;
+            for (const char *p = v; *p && n < RS_NCH;) {
+                while (*p == ' ' || *p == ',') p++;
+                if (*p < '0' || *p > '7') break;
+                m[n++] = (uint32_t)(*p - '0');
+                p++;
+            }
+            if (n == RS_NCH) memcpy(c->map, m, sizeof m);
+            else L("config: mapa invalido (hacen falta 8 indices de 0 a 7): %s", v);
         }
-        fill_silence(out);
-        return;
+    }
+}
+
+// Devuelve 1 si la config cambio (o es la primera vez).
+static int cfg_load(void) {
+    struct stat sb;
+    if (stat(CFG_, &sb) != 0) {
+        int fd = open(CFG_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) { write(fd, k_default_cfg, sizeof k_default_cfg - 1); close(fd); }
+        if (stat(CFG_, &sb) != 0) {
+            if (g_cfg_mtime == 0) { cfg_defaults(&g_cfg); g_cfg_mtime = 1; return 1; }
+            return 0;
+        }
+        L("config: no existia, escribi %s con los valores por defecto", CFG_);
+    }
+    if (sb.st_mtime == g_cfg_mtime) return 0;
+    g_cfg_mtime = sb.st_mtime;
+    struct cfg c;
+    cfg_defaults(&c);
+    int fd = open(CFG_, O_RDONLY);
+    if (fd >= 0) {
+        char *buf = calloc(1, 8192);
+        if (buf) {
+            read(fd, buf, 8191);
+            cfg_parse(&c, buf);
+            free(buf);
+        }
+        close(fd);
+    }
+    g_cfg = c;
+    L("config: modo %s, volumen %.2f, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, retardo %u ms, "
+      "latencia %u ms, tono %u ms, mapa %u%u%u%u%u%u%u%u, exigir_radio %u, apagar %u",
+      c.mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar", c.master, c.gain[0], c.gain[1], c.gain[2], c.gain[3],
+      c.gain[4], c.gain[5], c.gain[6], c.gain[7], c.delay_ms, c.latency_ms, c.chime_ms, c.map[0], c.map[1], c.map[2],
+      c.map[3], c.map[4], c.map[5], c.map[6], c.map[7], c.need_radio_on, c.off);
+    return 1;
+}
+
+// --------------------------------------------------------------- el bloque
+
+#define SVA(field) (g_block + RS_OFF_STATE + offsetof(struct rs_state, field))
+
+static uint64_t g_block;      // VA de nuestro bloque en el juego (0 = sin instalar)
+
+static uint64_t block_for(int i) {
+    uint64_t b = ((((RVA_BSS_END + 0x3FFF) & ~0x3FFFull) + 0x3FFFF) & ~0x3FFFFull) + 0x80000;
+    return g_base + b + (uint64_t)(BLOCK_FIRST + i) * RS_BLOCK_SIZE;
+}
+
+static int is_ours(uint64_t b) {
+    char tag[16];
+    uint64_t addr = 0;
+    return rd(b + RS_OFF_TAG, tag, 8) && !memcmp(tag, RS_TAG, 8) && rd64(b + RS_OFF_TAG + 8, &addr) && addr == b;
+}
+
+static int window_free(uint64_t g) {
+    uint8_t z[sizeof kBoot];
+    if (!rd(g, z, sizeof z)) return 0;
+    for (size_t i = 0; i < sizeof z; i++)
+        if (z[i]) return 0;
+    return 1;
+}
+
+// El bootstrap de radio305 (block_mapper.cpp, mapAt): el hilo de audio del juego
+// llama a su propio mmap. Devuelve 1 si quedo el bloque, 0 si no (*retry: probar
+// de nuevo mas tarde), -1 si el mmap rechazo esa direccion (probar la siguiente).
+static int boot_map(uint64_t block, int *retry) {
+    *retry = 0;
+    const uint64_t fn_mmap = lib_sym(k_libkernel, NID_MMAP);
+    const uint64_t fn_mprot = lib_sym(k_libkernel, NID_MPROTECT), fn_err = lib_sym(k_libkernel, NID_ERROR);
+    uint64_t got_mprot = 0, got_err = 0;
+    rd64(g_base + RVA_GOT_MPROT, &got_mprot);
+    rd64(g_base + RVA_GOT_ERROR, &got_err);
+    if (!fn_mmap || !fn_mprot || fn_mprot != got_mprot || !fn_err || fn_err != got_err) {
+        L("libkernel: mmap %#lx, mprotect %#lx (GOT %#lx), __error %#lx (GOT %#lx): no coinciden con el juego",
+          fn_mmap, fn_mprot, got_mprot, fn_err, got_err);
+        *retry = 1;
+        return 0;
+    }
+    uint64_t gap = 0;
+    const uint64_t bss_end = g_base + RVA_BSS_END, tail_end = (bss_end + 0x3FFF) & ~0x3FFFull;
+    for (size_t i = 0; i < NGAPS && !gap; i++) {
+        uint64_t g = ((bss_end + 0xFF) & ~0xFFull) + k_gap_off[i];
+        if (g >= bss_end && g + 0x100 <= tail_end && window_free(g)) gap = g;
+    }
+    if (!gap) { L("bootstrap: no hay ningun hueco libre en la cola del bss"); return 0; }
+
+    const uint64_t slot = g_base + RVA_WP_VTABLE;
+    uint64_t old = 0;
+    if (!rd64(slot, &old) || !old || old == gap) { *retry = 1; L("bootstrap: slot 0 ilegible"); return 0; }
+    const int p0 = kernel_get_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot);
+    if (p0 < 0) { L("bootstrap: proteccion del hueco ilegible"); return 0; }
+    if (kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, 7) != 0 ||
+        kernel_get_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot) != 7) {
+        kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, p0);
+        L("bootstrap: sin RWX para el hueco (pasa recien arrancado el juego)");
+        *retry = 1;
+        return 0;
+    }
+    uint8_t img[sizeof kBoot], back[sizeof kBoot], zero[sizeof kBoot];
+    memset(zero, 0, sizeof zero);
+    memcpy(img, kBoot, sizeof img);
+    const uint64_t blk_size = RS_BLOCK_SIZE;
+    memcpy(img + kBootOld, &old, 8);
+    memcpy(img + kBootMmap, &fn_mmap, 8);
+    memcpy(img + kBootError, &fn_err, 8);
+    memcpy(img + kBootBlk, &block, 8);
+    memcpy(img + kBootSize, &blk_size, 8);
+    if (!wr(gap, img, sizeof img) || !rd(gap, back, sizeof back) || memcmp(back, img, sizeof img)) {
+        wr(gap, zero, sizeof zero);
+        kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, p0);
+        L("bootstrap: no se pudo escribir");
+        *retry = 1;
+        return 0;
+    }
+    L("bootstrap en %#lx (proteccion %d), bloque pedido en %#lx", gap, p0, block);
+
+    const double t0 = now_s();
+    wr(slot, &gap, 8);
+    uint32_t flag = 0;
+    while (now_s() - t0 < 5) {
+        rd(gap + kBootFlag, &flag, 4);
+        if (flag == 2) break;
+        usleep(2000);
+    }
+    const double took = now_s() - t0;
+    uint64_t s8 = 0;
+    int restored = 0;
+    if (rd64(slot, &s8) && s8 == gap) restored = wr(slot, &old, 8) && rd64(slot, &s8) && s8 == old;
+
+    sleep_s(1);   // que nadie siga adentro del bootstrap
+    uint64_t result = 0;
+    uint32_t err = 0;
+    rd(gap + kBootFlag, &flag, 4);
+    rd64(gap + kBootResult, &result);
+    rd(gap + kBootErr, &err, 4);
+    if (restored && flag != 1) {
+        wr(gap, zero, sizeof zero);
+        kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, p0);
+    } else {
+        L("bootstrap: quedo en su lugar (flag %u, slot %s)", flag, restored ? "restaurado" : "cambiado por otro");
+    }
+    if (flag == 0) { L("bootstrap: ninguna llamada de audio en 5 s (juego en pausa o cargando?)"); *retry = 1; return 0; }
+    L("mmap del juego devolvio %#lx (errno %u) en %.1f ms", result, err, took * 1000);
+    if (result != block) return -1;
+    if (kernel_set_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE, 7) != 0 ||
+        kernel_get_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE) != 7) {
+        L("no se pudo poner el bloque en RWX");
+        return 0;
+    }
+    return 1;
+}
+
+static void cfg_to_state(struct rs_state *s, const struct cfg *c) {
+    s->enabled = c->off ? 0 : 1;
+    s->mode = c->mode;
+    s->chime_ms = c->chime_ms;
+    s->delay = c->delay_ms * 48u;
+    s->latency = c->latency_ms * 48u;
+    s->need_radio_on = c->need_radio_on;
+    s->master = c->master;
+    memcpy(s->gain, c->gain, sizeof s->gain);
+    memcpy(s->map, c->map, sizeof s->map);
+}
+
+// Escribe la configuracion en un bloque que ya corre (campo por campo, sin pisar contadores).
+static void push_cfg(void) {
+    struct rs_state s;
+    memset(&s, 0, sizeof s);
+    cfg_to_state(&s, &g_cfg);
+    wr(SVA(mode), &s.mode, 4);
+    wr(SVA(chime_ms), &s.chime_ms, 4);
+    wr(SVA(delay), &s.delay, 4);
+    wr(SVA(latency), &s.latency, 4);
+    wr(SVA(need_radio_on), &s.need_radio_on, 4);
+    wr(SVA(master), &s.master, 4);
+    wr(SVA(gain), s.gain, sizeof s.gain);
+    wr(SVA(map), s.map, sizeof s.map);
+    wr(SVA(enabled), &s.enabled, 4);
+    uint32_t running = 0, flag = 0, quit_was = 0;
+    rd(SVA(running), &running, 4);
+    rd(SVA(thr_flag), &flag, 4);
+    rd(SVA(quit), &quit_was, 4);   // 1 = lo cerramos nosotros (apagar=1)
+    if (g_cfg.off) {
+        uint32_t one = 1;
+        wr(SVA(quit), &one, 4);   // el hilo cierra el puerto; el hook queda encadenado sin hacer nada
+    } else if (!running && (flag == RS_THR_FAILED || (flag == RS_THR_OK && quit_was))) {
+        // Se volvio a prender (o el hilo habia fallado): que el hook cree otro hilo.
+        uint32_t zero = 0;
+        wr(SVA(quit), &zero, 4);
+        wr(SVA(thr_flag), &zero, 4);
+        L("pido un hilo de salida nuevo (el anterior estaba %s)", flag == RS_THR_FAILED ? "fallado" : "cerrado");
+    }
+}
+
+static int install(void) {
+    const uint64_t slot = g_base + RVA_WP_VTABLE, gen = g_base + RVA_WP_GENERATE;
+    uint64_t old = 0;
+    if (!rd64(slot, &old) || !old) { L("slot 0 ilegible"); return 0; }
+
+    // 1. un bloque nuestro de una corrida anterior en este mismo proceso del juego
+    for (int i = 0; i < NBLOCKS; i++) {
+        const uint64_t b = block_for(i);
+        if (kernel_get_vmem_protection(g_pid, (intptr_t)b, RS_BLOCK_SIZE) < 0 || !is_ours(b)) continue;
+        uint32_t ver = 0, running = 0;
+        rd(b + RS_OFF_STATE + offsetof(struct rs_state, version), &ver, 4);
+        uint8_t *code = malloc(sizeof kIngame);
+        int same = code && rd(b, code, sizeof kIngame) && !memcmp(code, kIngame, sizeof kIngame);
+        free(code);
+        g_block = b;
+        rd(SVA(running), &running, 4);
+        if (!same) {
+            L("en el juego hay otra version del mod (v%u, hilo %s): reinicia el juego para cargar esta", ver,
+              running ? "vivo" : "parado");
+            notify("Radio surround: reinicia el juego para cargar la version nueva");
+            g_block = 0;
+            return -1;
+        }
+        L("reuso nuestro bloque en %#lx (hilo %s)", b, running ? "vivo" : "parado");
+        if (old != b) {
+            uint32_t c0 = 0, c1 = 0;
+            rd(SVA(calls), &c0, 4);
+            sleep_s(0.3);
+            rd(SVA(calls), &c1, 4);
+            if (c1 == c0) {   // nadie nos llama: volver a ponernos adelante
+                wr(SVA(old), &old, 8);
+                wr(slot, &b, 8);
+                L("slot 0 tenia %#lx: me encadene adelante", old);
+            } else {
+                L("slot 0 tiene %#lx, que todavia nos llama: me quedo detras", old);
+            }
+        }
+        push_cfg();
+        return 1;
     }
 
-    intptr_t b0 = g_pool + (intptr_t)g_bi[0] * POOL_STRIDE;
-    intptr_t b1 = g_pool + (intptr_t)g_bi[1] * POOL_STRIDE;
-    if (rd(b0, fl, sizeof fl) && rd(b1, fr, sizeof fr)) upmix_block(fl, fr, out, GRAIN);
-    else fill_silence(out);
-}
-
-// ------------------------------------------------------------------ config
-
-static void parse_map(const char *v) {
-    int tmp[NLOG], n = 0;
-    const char *p = v;
-    while (*p && n < NLOG) {
-        char *end;
-        long x = strtol(p, &end, 10);
-        if (end == p) break;
-        tmp[n++] = (int)x;
-        p = end;
-        while (*p == ',' || *p == ' ') p++;
+    // 2. instalacion nueva
+    if (old != gen) L("slot 0 no es GenerateFrame (%#lx, otro mod?): me encadeno adelante", old);
+    const uint64_t fn_thread = lib_sym(k_libkernel, NID_PTHREAD_CREATE);
+    const uint64_t fn_usleep = lib_sym(k_libkernel, NID_USLEEP);
+    const uint64_t fn_init = lib_sym(k_libaudio, NID_AO_INIT), fn_open = lib_sym(k_libaudio, NID_AO_OPEN);
+    const uint64_t fn_output = lib_sym(k_libaudio, NID_AO_OUTPUT), fn_close = lib_sym(k_libaudio, NID_AO_CLOSE);
+    L("funciones en el juego: scePthreadCreate %#lx, sceKernelUsleep %#lx, sceAudioOutInit %#lx, Open %#lx, "
+      "Output %#lx, Close %#lx", fn_thread, fn_usleep, fn_init, fn_open, fn_output, fn_close);
+    if (!fn_thread || !fn_open || !fn_output) {
+        L("faltan funciones en el proceso del juego: no instalo");
+        return 0;
     }
-    if (n == NLOG) for (int i = 0; i < NLOG; i++) g_map[i] = tmp[i];
-}
 
-static void set_key(const char *k, const char *v) {
-    if      (!strcmp(k, "mode")) {
-        if      (!strcmp(v, "idle"))  g_mode = M_IDLE;
-        else if (!strcmp(v, "probe")) g_mode = M_PROBE;
-        else if (!strcmp(v, "wav"))   { g_mode = M_WAV; scan_tracks(); }
-        else if (!strcmp(v, "game"))  g_mode = M_GAME;
-        L("modo -> %s", mode_name(g_mode));
+    uint64_t block = 0;
+    for (int i = 0; i < NBLOCKS && !block; i++) {
+        const uint64_t b = block_for(i);
+        if (kernel_get_vmem_protection(g_pid, (intptr_t)b, RS_BLOCK_SIZE) >= 0) {
+            L("%#lx ya esta ocupado por otra cosa: no lo uso", b);
+            continue;
+        }
+        int retry = 0;
+        int r = boot_map(b, &retry);
+        if (r == 1) block = b;
+        else if (r == 0) return retry ? 0 : -1;
     }
-    else if (!strcmp(k, "map"))         parse_map(v);
-    else if (!strcmp(k, "g_front"))     g_g_front     = atof(v);
-    else if (!strcmp(k, "g_center"))    g_g_center    = atof(v);
-    else if (!strcmp(k, "g_lfe"))       g_g_lfe       = atof(v);
-    else if (!strcmp(k, "g_rear_mid"))  g_g_rear_mid  = atof(v);
-    else if (!strcmp(k, "g_rear_side")) g_g_rear_side = atof(v);
-    else if (!strcmp(k, "g_side"))      g_g_side      = atof(v);
-    else if (!strcmp(k, "master"))      g_master      = atof(v);
-    else if (!strcmp(k, "rear_ms"))     g_rear_ms     = (unsigned)atoi(v);
-    else if (!strcmp(k, "tone_hz"))     g_tone_hz     = (unsigned)atoi(v);
-    else if (!strcmp(k, "ch"))          g_tone_ch     = atoi(v);
-    else if (!strcmp(k, "tone_ch"))     g_tone_ch     = atoi(v);
-    else if (!strcmp(k, "port_type"))   g_next_type   = atoi(v);
-    else if (!strcmp(k, "port_user"))   g_next_user   = atoi(v);
-    else if (!strcmp(k, "port_param"))  g_next_param  = atoi(v);
-    else if (!strcmp(k, "scan_back"))   g_scan_back   = strtoul(v, NULL, 0);
-    else if (!strcmp(k, "scan_fwd"))    g_scan_fwd    = strtoul(v, NULL, 0);
-}
+    if (!block) { L("no hay lugar para el bloque"); return -1; }
 
-static void save_cfg(void) {
-    FILE *f = fopen(CFG_, "w");
-    if (!f) return;
-    fprintf(f,
-      "# radio-surround - guardado desde el menu web\n"
-      "mode=%s\n"
-      "map=%d,%d,%d,%d,%d,%d,%d,%d\n"
-      "g_front=%.2f\ng_center=%.2f\ng_lfe=%.2f\n"
-      "g_rear_mid=%.2f\ng_rear_side=%.2f\ng_side=%.2f\n"
-      "rear_ms=%u\nmaster=%.2f\ntone_hz=%u\ntone_ch=%d\n"
-      "# Puerto de audio para el PROXIMO arranque (el menu los escribe).\n"
-      "# port_user: 0 = usuario logueado, 255 = sistema\n"
-      "port_type=%d\nport_user=%d\nport_param=%d\n",
-      mode_name(g_mode),
-      g_map[0], g_map[1], g_map[2], g_map[3], g_map[4], g_map[5], g_map[6], g_map[7],
-      g_g_front, g_g_center, g_g_lfe, g_g_rear_mid, g_g_rear_side, g_g_side,
-      g_rear_ms, g_master, g_tone_hz, g_tone_ch,
-      g_next_type  >= 0 ? g_next_type  : g_p_type,
-      g_next_user  >= 0 ? g_next_user  : g_p_user,
-      g_next_param >= 0 ? g_next_param : g_p_param);
-    fclose(f);
-    L("config guardada en %s", CFG_);
-}
+    if (sizeof kIngame > RS_CODE_MAX) { L("imagen demasiado grande"); return -1; }
+    struct rs_state s;
+    memset(&s, 0, sizeof s);
+    s.old = old;
+    s.mixer = g_base + RVA_MIXER;
+    s.mgr = g_base + RVA_RADIO_MGR;
+    s.fn_thread = fn_thread, s.fn_usleep = fn_usleep, s.fn_init = fn_init;
+    s.fn_open = fn_open, s.fn_output = fn_output, s.fn_close = fn_close;
+    s.out_buf = block + RS_OFF_OUT;
+    s.pool_off = OFF_MIXER_POOL;
+    s.off_tuned = OFF_TUNED, s.off_vehicle = OFF_VEHICLE, s.off_radio_on = OFF_RADIO_ON;
+    s.off_sound_id = OFF_WP_SOUND;
+    s.param = 5;                       // float 8 canales: el que sono en la app Surround Test
+    s.version = RS_VERSION;
+    s.target = 0xFFFF;
+    cfg_to_state(&s, &g_cfg);
 
-static void load_cfg(void) {
-    FILE *f = fopen(CFG_, "r");
-    if (!f) { save_cfg(); return; }
-    char k[64], v[96], line[200];
-    while (fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        if (sscanf(line, "%63[^=]=%95[^\n\r]", k, v) == 2) set_key(k, v);
+    uint8_t *back = malloc(sizeof kIngame);
+    struct rs_state chk;
+    g_block = block;
+    if (!back || !wr(block, kIngame, sizeof kIngame) || !rd(block, back, sizeof kIngame) ||
+        memcmp(back, kIngame, sizeof kIngame) || !wr(block + RS_OFF_STATE, &s, sizeof s) ||
+        !rd(block + RS_OFF_STATE, &chk, sizeof chk) || memcmp(&chk, &s, sizeof s)) {
+        free(back);
+        L("no se pudo escribir el codigo en el bloque");
+        g_block = 0;
+        return 0;
     }
-    fclose(f);
+    free(back);
+    char tag[16];
+    memcpy(tag, RS_TAG, 8);
+    memcpy(tag + 8, &block, 8);
+    wr(block + RS_OFF_TAG, tag, sizeof tag);
+
+    // Releer el slot justo antes: pudo cambiar durante el bootstrap (otro mod). Solo
+    // encadenamos a GenerateFrame o a algo con pinta de codigo, nunca a un bootstrap ajeno.
+    uint64_t cur = 0;
+    if (!rd64(slot, &cur) || !cur) { L("slot 0 ilegible antes de instalar"); g_block = 0; return 0; }
+    if (cur != old) {
+        // La cola del bss es donde viven los bootstraps temporales (nuestro y de radio305).
+        const uint64_t tail0 = g_base + RVA_BSS_END, tail1 = (tail0 + 0x3FFF) & ~0x3FFFull;
+        if (cur >= tail0 && cur < tail1) {
+            L("slot 0 cambio a %#lx durante la instalacion (bootstrap de otro mod?): reintento", cur);
+            g_block = 0;
+            return 0;
+        }
+        L("slot 0 cambio a %#lx durante la instalacion: me encadeno a eso", cur);
+        old = cur;
+        wr(SVA(old), &old, 8);
+    }
+    // Una sola escritura de 8 bytes alineados: el juego la toma en la proxima llamada.
+    uint64_t now8 = 0;
+    if (!wr(slot, &block, 8) || !rd64(slot, &now8) || now8 != block) {
+        L("no se pudo instalar el hook (slot quedo en %#lx)", now8);
+        if (now8 == block) wr(slot, &old, 8);
+        g_block = 0;
+        return 0;
+    }
+    L("hook instalado en %#lx (encadenado a %#lx%s), imagen de %u bytes", block, old,
+      old == gen ? ": GenerateFrame" : ": otro mod", (unsigned)sizeof kIngame);
+    return 1;
 }
 
-// ---------------------------------------------------------------- menu web
+// ------------------------------------------------------------ vigilancia
 
-static void http_start(void) {
-    g_srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_srv < 0) { L("!! sin socket para el menu web"); return; }
-    int on = 1;
-    setsockopt(g_srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+static const char *thr_name(uint32_t f) {
+    return f == RS_THR_NONE ? "sin crear" : f == RS_THR_CREATING ? "creandose" : f == RS_THR_OK ? "creado" : "fallo";
+}
 
+static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, uint32_t sound) {
+    char b[2048];
+    int n = snprintf(b, sizeof b,
+                     "radio-surround (%s), pid del juego %d, bloque %#lx\n"
+                     "\n[juego]\n  vehiculo %#lx, radio %u, emisora sintonizada %u, activo %u\n"
+                     "\n[hook]\n  llamadas %u, de la emisora %u, ticks capturados %u, otros emisores %u, cambios de dueno %u\n"
+                     "  canales del wave player %u, pico de la radio %.3f, silenciados (reemplazar) %u\n"
+                     "\n[hilo]\n  %s (rc %d), sceAudioOutInit %#x, sceAudioOutOpen %#x, vivo %u\n"
+                     "  bloques %u, fallos %u (ultimo rc %#x), sonando %u, arranques %u, faltantes %u, saltos %u\n"
+                     "  anillo %d frames\n"
+                     "  picos por indice: 0=%.3f 1=%.3f 2=%.3f 3=%.3f 4=%.3f 5=%.3f 6=%.3f 7=%.3f\n",
+                     BUILD, (int)g_pid, g_block, veh, on, sound, s->active, s->calls, s->hits, s->ticks, s->foreign,
+                     s->switches, s->nch_seen, s->peak_in, s->zeroed, thr_name(s->thr_flag), s->thr_rc,
+                     (unsigned)s->init_rc, (unsigned)s->open_rc, s->running, s->blocks, s->out_err,
+                     (unsigned)s->last_out_rc, s->playing, s->primes, s->under, s->over, (int)(s->wpos - s->rpos),
+                     s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
+    int fd = open(STATUS_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) { write(fd, b, n); close(fd); }
+}
+
+// Corre mientras el juego viva. Devuelve cuando el juego se cerro.
+static void watch(void) {
+    struct rs_state s, prev;
+    memset(&prev, 0, sizeof prev);
+    prev.thr_flag = 0xFFFFFFFF;
+    uint32_t last_target = 0xFFFFFFFF, last_active = 0xFFFFFFFF, last_on = 0xFFFFFFFF;
+    double next_status = 0, next_cfg = 0, next_line = now_s() + 5;
+    int notified = 0, fails = 0;
+    for (;;) {
+        // estado del juego, leido con mdbg (no puede tirar abajo el juego)
+        uint64_t mgr = 0, veh = 0, stn = 0;
+        uint8_t on = 0;
+        uint16_t sound = 0xFFFF;
+        int ok = rd64(g_base + RVA_RADIO_MGR, &mgr);
+        if (!ok) {
+            if (++fails > 25) return;   // medio segundo sin poder leer: el juego se cerro
+            usleep(20000);
+            continue;
+        }
+        fails = 0;
+        if (mgr) {
+            rd64(mgr + OFF_VEHICLE, &veh);
+            rd64(mgr + OFF_TUNED, &stn);
+            rd(mgr + OFF_RADIO_ON, &on, 1);
+            if (stn) rd(stn + OFF_STATION_ID, &sound, 2);
+        }
+        const uint32_t active = !g_cfg.off && veh && stn && sound != 0xFFFF && (!g_cfg.need_radio_on || on);
+        const uint32_t target = sound;
+        if (target != last_target) wr(SVA(target), &target, 4);
+        if (active != last_active) wr(SVA(active), &active, 4);
+        if (target != last_target || active != last_active || on != last_on)
+            L("vehiculo %#lx, radio %u, emisora %u -> %s", veh, on, target, active ? "capturando" : "en espera");
+        last_target = target, last_active = active, last_on = on;
+        uint32_t calls = 0;
+        rd(SVA(calls), &calls, 4);
+        const uint32_t lease = calls + LEASE_CALLS;
+        wr(SVA(lease), &lease, 4);
+
+        const double t = now_s();
+        if (t >= next_cfg) {
+            next_cfg = t + 2;
+            if (cfg_load()) push_cfg();
+        }
+        if (t >= next_status) {
+            next_status = t + 1;
+            if (rd(g_block + RS_OFF_STATE, &s, sizeof s)) {
+                write_status(&s, veh, on, sound);
+                if (s.thr_flag != prev.thr_flag || s.open_rc != prev.open_rc || s.init_rc != prev.init_rc)
+                    L("hilo %s (rc %d), sceAudioOutInit %#x, sceAudioOutOpen %#x", thr_name(s.thr_flag), s.thr_rc,
+                      (unsigned)s.init_rc, (unsigned)s.open_rc);
+                if (!notified && s.open_rc > 0 && s.blocks > 50) {
+                    notify("Radio surround: puerto de 8 canales abierto en el juego");
+                    notified = 1;
+                } else if (!notified && (s.thr_flag == RS_THR_FAILED || (s.thr_flag == RS_THR_OK && !s.running &&
+                                                                         s.open_rc < 0))) {
+                    notify("Radio surround: no se pudo abrir el audio (ver surround.log)");
+                    notified = 1;
+                }
+                if (t >= next_line) {
+                    next_line = t + 10;
+                    L("hook %u llamadas, %u de la emisora, %u ticks | hilo %u bloques, %u fallos, %u faltantes, "
+                      "%u saltos, anillo %d | picos radio %.2f C %.2f SL %.2f SR %.2f",
+                      s.calls, s.hits, s.ticks, s.blocks, s.out_err, s.under, s.over, (int)(s.wpos - s.rpos),
+                      s.peak_in, s.peak[s.map[RS_C] & 7], s.peak[s.map[RS_SL] & 7], s.peak[s.map[RS_SR] & 7]);
+                }
+                prev = s;
+            }
+        }
+        usleep(20000);
+    }
+}
+
+// ------------------------------------------------------------------- main
+
+static int take_lock(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 1;
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_port   = htons(WEB_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-
-    if (bind(g_srv, (struct sockaddr *)&a, sizeof a) != 0) {
-        L("!! el puerto %d esta ocupado; sin menu web", WEB_PORT);
-        close(g_srv); g_srv = -1; return;
-    }
-    listen(g_srv, 4);
-    fcntl(g_srv, F_SETFL, fcntl(g_srv, F_GETFL, 0) | O_NONBLOCK);
-
-    // Averiguar la IP de la consola para no tener que adivinarla. Un socket UDP
-    // "conectado" no manda ni un paquete: solo fija la ruta de salida.
-    char ip[32] = "<IP-de-la-PS5>";
-    int u = socket(AF_INET, SOCK_DGRAM, 0);
-    if (u >= 0) {
-        struct sockaddr_in r;
-        memset(&r, 0, sizeof r);
-        r.sin_family = AF_INET;
-        r.sin_port   = htons(53);
-        r.sin_addr.s_addr = htonl(0x08080808);
-        struct sockaddr_in me;
-        socklen_t ml = sizeof me;
-        if (connect(u, (struct sockaddr *)&r, sizeof r) == 0 &&
-            getsockname(u, (struct sockaddr *)&me, &ml) == 0) {
-            uint32_t h = ntohl(me.sin_addr.s_addr);
-            snprintf(ip, sizeof ip, "%u.%u.%u.%u",
-                     (h >> 24) & 0xFF, (h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF);
-        }
-        close(u);
-    }
-    L("menu web en http://%s:%d", ip, WEB_PORT);
+    a.sin_port = htons(LOCK_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return 0; }
+    listen(s, 1);
+    return 1;   // queda abierto a proposito mientras vivamos
 }
 
-static void send_all(int c, const char *b, size_t n) {
-    size_t s = 0;
-    while (s < n) {
-        ssize_t w = send(c, b + s, n - s, 0);
-        if (w <= 0) break;
-        s += (size_t)w;
+static int verify_build(void) {
+    unsigned match = 0, readable = 0;
+    for (size_t i = 0; i < NCHECKS; i++) {
+        uint64_t v = 0;
+        if (!rd64(g_base + k_checks[i][0], &v)) continue;
+        readable++;
+        if (v == g_base + k_checks[i][1]) match++;
     }
+    if (!readable) return -1;   // todavia no legible
+    L("version del juego: %u de %u comprobaciones coinciden con 01.002.001", match, (unsigned)NCHECKS);
+    return match * 4 >= NCHECKS * 3;
 }
-
-static void respond(int c, const char *ctype, const char *body, size_t n) {
-    char h[192];
-    int hn = snprintf(h, sizeof h,
-        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "Cache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, n);
-    send_all(c, h, (size_t)hn);
-    send_all(c, body, n);
-}
-
-// Decodifica %XX de la query
-static void urldec(char *s) {
-    char *o = s;
-    for (char *p = s; *p; p++) {
-        if (*p == '%' && p[1] && p[2]) {
-            char hx[3] = { p[1], p[2], 0 };
-            *o++ = (char)strtol(hx, NULL, 16);
-            p += 2;
-        } else if (*p == '+') *o++ = ' ';
-        else *o++ = *p;
-    }
-    *o = 0;
-}
-
-static void handle_query(char *q) {
-    char *save = NULL;
-    for (char *tok = strtok_r(q, "&", &save); tok; tok = strtok_r(NULL, "&", &save)) {
-        char *eq = strchr(tok, '=');
-        if (!eq) continue;
-        *eq = 0;
-        urldec(eq + 1);
-        set_key(tok, eq + 1);
-    }
-}
-
-static void http_poll(void) {
-    if (g_srv < 0) return;
-    int c = accept(g_srv, NULL, NULL);
-    if (c < 0) return;
-
-    // En FreeBSD (y la PS5 lo es) el socket aceptado HEREDA O_NONBLOCK del
-    // socket de escucha. Como recv() se llama microsegundos despues del accept,
-    // la peticion del cliente todavia no llego, recv() devuelve EAGAIN al
-    // instante y se cerraba la conexion SIN CONTESTAR. Y SO_RCVTIMEO no aplica
-    // a un socket no bloqueante, asi que los 120 ms de abajo no servian de nada.
-    // Sintoma: "Empty reply from server" casi siempre, y el menu que a veces
-    // responde y a veces no. Hay que volverlo bloqueante a mano.
-    int fl = fcntl(c, F_GETFL, 0);
-    if (fl >= 0) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
-
-    // Acotar cuanto puede frenar al audio una peticion
-    struct timeval tv = { 0, 120000 };          // 120 ms
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-
-    char req[1024];
-    ssize_t n = recv(c, req, sizeof req - 1, 0);
-    if (n <= 0) { close(c); return; }
-    req[n] = 0;
-
-    char *sp = strchr(req, ' ');
-    if (!sp) { close(c); return; }
-    char *path = sp + 1;
-    char *sp2 = strchr(path, ' ');
-    if (sp2) *sp2 = 0;
-
-    char *q = strchr(path, '?');
-    if (q) *q++ = 0;
-
-    if (!strcmp(path, "/api/state")) {
-        // Con margen: un JSON truncado no parsea y la pagina se queda en blanco.
-        char j[1408];
-        int jn = snprintf(j, sizeof j,
-            "{\"mode\":\"%s\",\"map\":[%d,%d,%d,%d,%d,%d,%d,%d],"
-            "\"g_front\":%.2f,\"g_center\":%.2f,\"g_lfe\":%.2f,"
-            "\"g_rear_mid\":%.2f,\"g_rear_side\":%.2f,\"g_side\":%.2f,"
-            "\"master\":%.2f,\"rear_ms\":%u,\"tone_hz\":%u,\"tone_ch\":%d,"
-            "\"build\":\"%s\","
-            "\"p_type\":%d,\"p_user\":%d,\"p_param\":%d,\"uid\":%d,"
-            "\"n_type\":%d,\"n_user\":%d,\"n_param\":%d,"
-            "\"port\":%d,\"nch\":%d,\"blocks\":%lu,\"src\":\"%s\","
-            "\"open_rc\":%d,\"vol_rc\":%d,\"cfg_rc\":%d,"
-            "\"out_rc\":%d,\"out_err\":%lu,"
-            "\"peak_l\":%.3f,\"peak_r\":%.3f}",
-            mode_name(g_mode),
-            g_map[0], g_map[1], g_map[2], g_map[3], g_map[4], g_map[5], g_map[6], g_map[7],
-            g_g_front, g_g_center, g_g_lfe, g_g_rear_mid, g_g_rear_side, g_g_side,
-            g_master, g_rear_ms, g_tone_hz, g_tone_ch,
-            RS_BUILD,
-            g_p_type, g_p_user, g_p_param, g_user_initial,
-            g_next_type, g_next_user, g_next_param,
-            g_port, g_nch_real, g_blocks, g_src,
-            g_open_rc, g_vol_rc, g_cfg_rc, g_out_rc, g_out_err,
-            g_peak_l, g_peak_r);
-        if (jn < 0 || (size_t)jn >= sizeof j) {
-            L("!! el JSON de /api/state no entro en el buffer (%d bytes)", jn);
-            jn = (int)sizeof j - 1;
-        }
-        respond(c, "application/json", j, (size_t)jn);
-    } else if (!strcmp(path, "/api/set") || !strcmp(path, "/api/tone")) {
-        if (q) handle_query(q);
-        // La sonda se guarda sola: probar una combinacion obliga a recargar, y
-        // si el canal no sobrevive la recarga no se oye nada y parece que fallo.
-        if (!strcmp(path, "/api/tone")) save_cfg();
-        respond(c, "application/json", "{\"ok\":1}", 8);
-    } else if (!strcmp(path, "/api/port")) {
-        int t = g_p_type, u = g_p_user, pa = g_p_param;   // 0 en user = usuario logueado
-        if (q) {
-            char *save = NULL;
-            for (char *tok = strtok_r(q, "&", &save); tok; tok = strtok_r(NULL, "&", &save)) {
-                char *eq = strchr(tok, '=');
-                if (!eq) continue;
-                *eq = 0;
-                int v = (int)strtol(eq + 1, NULL, 0);
-                if      (!strcmp(tok, "type"))  t  = v;
-                else if (!strcmp(tok, "param")) pa = v;
-                else if (!strcmp(tok, "user"))  u  = v;   // 0 = usuario logueado, 0xFF = sistema
-            }
-        }
-        // No se reabre en caliente: cerrar el puerto deja al proceso sin audio
-        // para siempre. Se guarda la eleccion y se aplica al volver a cargar.
-        g_next_type  = t;
-        g_next_user  = u;
-        g_next_param = pa;
-        save_cfg();
-        L("menu: combinacion elegida para el proximo arranque: type=%d user=%#x param=%d",
-          t, (unsigned)u, pa);
-        char j[192];
-        int jn = snprintf(j, sizeof j,
-            "{\"ok\":1,\"saved\":1,\"type\":%d,\"user\":%d,\"param\":%d}", t, u, pa);
-        respond(c, "application/json", j, (size_t)jn);
-    } else if (!strcmp(path, "/api/log")) {
-        // Las ultimas lineas del log, para diagnosticar sin USB ni FTP.
-        static char lb[16384];
-        size_t ln = 0;
-        FILE *f = fopen(LOG_, "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            long off = sz > (long)sizeof lb - 1 ? sz - ((long)sizeof lb - 1) : 0;
-            fseek(f, off, SEEK_SET);
-            ln = fread(lb, 1, sizeof lb - 1, f);
-            fclose(f);
-        }
-        lb[ln] = 0;
-        if (ln == 0) { snprintf(lb, sizeof lb, "(no se pudo leer %s)\n", LOG_); ln = strlen(lb); }
-        respond(c, "text/plain; charset=utf-8", lb, ln);
-    } else if (!strcmp(path, "/api/quit")) {
-        static const char ok[] = "{\"ok\":1,\"quit\":1}";
-        respond(c, "application/json", ok, sizeof ok - 1);
-        close(c);
-        L("cierre pedido desde el menu web: suelto el puerto de audio y salgo");
-        if (ao_close && g_port >= 0) ao_close(g_port);
-        if (g_log) fclose(g_log);
-        usleep(150000);                 // que termine de salir la respuesta
-        _exit(0);
-    } else if (!strcmp(path, "/api/save")) {
-        save_cfg();
-        respond(c, "application/json", "{\"ok\":1}", 8);
-    } else {
-        respond(c, "text/html; charset=utf-8", RS_PAGE, sizeof RS_PAGE - 1);
-    }
-    close(c);
-}
-
-// --------------------------------------------------------------------- main
 
 int main(void) {
+    g_t0 = now_s();
     mkdir(DIR_, 0777);
-    mkdir(DIR_ "/music", 0777);
-
-    // El log se abre ANTES del lock y en modo append: si no arrancamos porque
-    // habia otra instancia, eso tiene que quedar escrito. Antes se salia sin
-    // dejar una sola linea y parecia que el payload no se habia cargado.
-    struct stat lst;
-    const char *lmode = (stat(LOG_, &lst) == 0 && lst.st_size > (1 << 20)) ? "w" : "a";
-    g_log = fopen(LOG_, lmode);
-    if (!g_log) return 1;
-
-    L("%s", "");
-    L("=== radio-surround === (build %s)", RS_BUILD);
-    if (lmode[0] == 'w') L("(el log anterior pasaba 1 MiB: lo empiezo de cero)");
-
+    rename(LOG_, LOG_OLD);
+    g_log = open(LOG_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    L("radio-surround %s (estado v%u, imagen %u bytes)", BUILD, RS_VERSION, (unsigned)sizeof kIngame);
     if (!take_lock()) {
-        L("ya hay otra instancia viva: el puerto %d esta ocupado.", LOCK_PORT);
-        L("  Suspender la consola o sacar el USB NO mata el proceso anterior.");
-        L("  El menu web que ves en el celular lo sirve ESA instancia vieja,");
-        L("  con su codigo y su config, no el .elf que acabas de cargar.");
-
-        if (ask_old_to_quit()) L("  le pedi que se cierre; espero a que suelte el puerto");
-        else L("  no contesto /api/quit: es un build viejo que no sabe cerrarse solo");
-
-        int got = 0;
-        for (int i = 0; i < 50 && !got; i++) { usleep(100000); got = take_lock(); }
-
-        if (!got) {
-            L("!! la instancia vieja sigue viva despues de 5 s.");
-            L("   Reinicia la consola (apagado completo, no suspension) y carga");
-            L("   el payload UNA sola vez. No hay forma de matarla desde aca.");
-            fclose(g_log);
-            return 1;
-        }
-        L("  instancia vieja cerrada. Sigo yo.");
+        L("ya hay otra instancia corriendo (puerto %d ocupado): salgo", LOCK_PORT);
+        notify("Radio surround ya estaba cargado");
+        return 0;
     }
-    find_usb();
-    if (g_usb[0]) {
-        char up[128];
-        snprintf(up, sizeof up, "%s/radio-surround.log", g_usb);
-        g_log_usb = fopen(up, "a");
-        L("USB en %s", g_usb);
-        L("copia del log en %s %s", up, g_log_usb ? "" : "(NO se pudo abrir)");
-    } else {
-        L("sin USB escribible: el log queda solo en %s", LOG_);
-    }
+    cfg_load();
+    notify("Radio surround cargado: abri GTA VI y subite a un auto");
 
-    load_cfg();
-    L("modo inicial: %s", mode_name(g_mode));
-
-    if (!audio_open()) {
-        L("!! sin puerto de audio. Nada que hacer.");
-        fclose(g_log);
-        return 1;
-    }
-    if (g_nch_real == 2)
-        L("OJO: solo estereo. El upmix sale, pero sin canales traseros reales.");
-
-    http_start();
-    if (g_mode == M_WAV) scan_tracks();
-
-    static int16_t out[GRAIN * NCH];
-
-    // Un bloque de audio por vuelta, y entre medio se atiende el menu web.
-    // A 256 frames / 48 kHz eso son ~187 vueltas por segundo: de sobra para la UI.
     for (;;) {
-        http_poll();
+        g_pid = find_game();
+        if (g_pid <= 0) { sleep_s(2); continue; }
+        L("GTA VI encontrado: pid %d", (int)g_pid);
+        uint32_t h = 0;
+        g_base = 0;
+        if (kernel_dynlib_handle(g_pid, "eboot.bin", &h) == 0) g_base = (uint64_t)kernel_dynlib_mapbase_addr(g_pid, h);
+        if (!g_base) g_base = 0x400000;
+        if (g_base != 0x400000) L("base del modulo %#lx (se esperaba 0x400000)", g_base);
 
-        // Un reopen fallido desde el menu deja el puerto cerrado: seguimos
-        // atendiendo el menu para que se pueda elegir otra combinacion, pero
-        // no se llama a sceAudioOutOutput con un handle invalido.
-        if (g_port < 0) { usleep(5000); continue; }
-
-        switch (g_mode) {
-            case M_PROBE: fill_tone(out);    break;
-            case M_WAV:   fill_wav(out);     break;
-            case M_GAME:  fill_game(out);    break;
-            default:      fill_silence(out); break;
+        // esperar a que el juego cargue: firmas legibles y el mixer y el radio manager con valor
+        int ready = 0, refused = 0, mismatches = 0;
+        for (int tries = 0; tries < 600 && !ready; tries++) {
+            if (find_game() != g_pid) break;
+            int v = verify_build();
+            if (v == 0 && ++mismatches >= 15) { refused = 1; break; }   // 15 s seguidos: otra version
+            if (v != 0) mismatches = 0;
+            uint64_t mixer = 0, mgr = 0, slot = 0;
+            if (v == 1 && rd64(g_base + RVA_MIXER, &mixer) && mixer && rd64(g_base + RVA_RADIO_MGR, &mgr) && mgr &&
+                rd64(g_base + RVA_WP_VTABLE, &slot) && slot)
+                ready = 1;
+            else sleep_s(1);
         }
+        if (refused) {
+            notify("Radio surround: esta version de GTA VI no es la 01.002.001, no hago nada");
+            while (find_game() == g_pid) sleep_s(5);
+            continue;
+        }
+        if (!ready) { sleep_s(2); continue; }
 
-        // Siempre generamos 8 canales intercalados y recien aca empaquetamos
-        // a lo que el puerto realmente abrio.
-        if (g_nch_real == 2) {
-            static int16_t st[GRAIN * 2];
-            int pl = g_map[FL] >= 0 && g_map[FL] < (int)NCH ? g_map[FL] : 0;
-            int pr = g_map[FR] >= 0 && g_map[FR] < (int)NCH ? g_map[FR] : 1;
-            for (unsigned i = 0; i < GRAIN; i++) {
-                st[i * 2]     = out[(size_t)i * NCH + pl];
-                st[i * 2 + 1] = out[(size_t)i * NCH + pr];
-            }
-            g_out_rc = ao_output(g_port, st);
-        } else if (g_nch_real == 1) {
-            // Mono (altavoz del mando): sumamos los 8 para que la sonda se oiga
-            // sea cual sea el canal elegido.
-            static int16_t mo[GRAIN];
-            for (unsigned i = 0; i < GRAIN; i++) {
-                int acc = 0;
-                for (unsigned k = 0; k < NCH; k++) acc += out[(size_t)i * NCH + k];
-                if (acc >  32767) acc =  32767;
-                if (acc < -32768) acc = -32768;
-                mo[i] = (int16_t)acc;
-            }
-            g_out_rc = ao_output(g_port, mo);
+        int r = 0;
+        for (int tries = 0; tries < 30 && r == 0 && find_game() == g_pid; tries++) {
+            r = install();
+            if (r == 0) sleep_s(10);
+        }
+        if (r == 1) {
+            notify("Radio surround instalado en el juego");
+            watch();
+            L("el juego se cerro");
         } else {
-            g_out_rc = ao_output(g_port, out);
+            L("no se instalo (%d): espero a que se cierre el juego", r);
+            while (find_game() == g_pid) sleep_s(5);
         }
-        g_blocks++;
-
-        if (g_out_rc < 0) {
-            if (g_out_err == 0 || (g_out_err % 2000) == 0)
-                L("!! sceAudioOutOutput fallo: %d (%#x) en el bloque %lu",
-                  g_out_rc, (unsigned)g_out_rc, g_blocks);
-            g_out_err++;
-            usleep(5000);          // si falla al instante, no quemar la CPU
-        } else if ((g_blocks % 11250) == 0) {
-            L("vivo: %lu bloques (~%lu s), modo %s, fuente %s, fallos %lu",
-              g_blocks, g_blocks * GRAIN / RATE, mode_name(g_mode), g_src, g_out_err);
-        }
+        g_block = 0;
+        g_pid = -1;
     }
-
     return 0;
 }

@@ -1,8 +1,9 @@
-name: Build Surround Test
+name: Build Surround Test y radio-surround
 
 # Compila la app nativa Surround Test (carpeta PPSA99515 para ShadowMount+).
-# Los payloads viejos (payload/ y mod/) ya no se compilan: su código sigue en
-# el repo para cuando se retome el mod.
+# Y el mod radio-surround (mod/): un payload que instala dentro de GTA VI el
+# hook de la radio y el hilo de audio de 8 canales. payload/ (diagnóstico viejo)
+# ya no se compila.
 
 on:
   push:
@@ -55,5 +56,56 @@ jobs:
           # El zip, como hace la plantilla (tooling.yml): guarda cada archivo con
           # permisos 0777, que el artefacto de GitHub no conserva en archivos sueltos.
           path: app/dist/PPSA99515.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  mod:
+    # Mismo runner que el CI oficial del SDK de payloads: necesita clang-18.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout del SDK de payloads
+        uses: actions/checkout@v5
+        with:
+          repository: ps5-payload-dev/sdk
+          path: sdk
+
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bash clang-18 lld-18 llvm-18 wget xxd python3 build-essential
+
+      - name: Instalar el SDK
+        working-directory: sdk
+        run: |
+          make DESTDIR=${{ runner.tool_cache }}/ps5-payload-sdk clean install
+          echo "PS5_PAYLOAD_SDK=${{ runner.tool_cache }}/ps5-payload-sdk" >> $GITHUB_ENV
+
+      - name: Checkout del proyecto
+        uses: actions/checkout@v5
+        with:
+          path: repo
+
+      # El hook y el upmix reales (ingame.c) contra un wave player simulado.
+      - name: Prueba del codigo del juego en el host
+        run: make -C repo/mod test
+
+      - name: Compilar radio-surround
+        run: make -C repo/mod
+
+      # Las unicas llamadas permitidas son indirectas (punteros que escribe el payload).
+      - name: Revisar la imagen del juego
+        run: |
+          ls -l repo/mod/build/ingame.bin repo/mod/radio-surround.elf
+          llvm-objdump-18 -d --no-show-raw-insn repo/mod/build/ingame.elf | grep -E "\scall" || true
+
+      - name: Subir el payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: radio-surround
+          path: |
+            repo/mod/radio-surround.elf
+            repo/mod/README.md
           if-no-files-found: error
           retention-days: 30

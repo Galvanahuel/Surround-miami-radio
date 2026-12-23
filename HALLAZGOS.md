@@ -427,3 +427,57 @@ código y la documentación de proyectos que funcionan en consola:
 - Altavoz del mando: puerto `PADSPK` = 4, S16 mono = 0 y `sceAudioOutOutputs` con
   `{s32 handle; void *ptr}` (shadPS4 `audioout.h`). Con el usuario sistema daba
   `0x80260011` en el payload; la 0.4 lo abre con el usuario en primer plano.
+
+## Retomar el mod con lo aprendido en la app (23/12/2026)
+
+Fuentes releídas (clonadas de nuevo): ZiZc3/VI-Patch (`src/radio/svc/`), ZackBeal/radio305-ps5
+(`src/game/`, `docs/gta6-radio-re.md`) y OnlyMoisties/gta6-menu-base (`FUNCTIONS.md`).
+
+### Por qué el payload nunca sonó: confirmado por VI-Patch
+
+`vi_radio_svc.c` lo dice en la primera línea: el servicio de parlantes se inyecta en SceShellUI
+porque ese proceso **"tiene el cupo de audio que a los payloads les falta"**. Coincide con lo que
+medimos: el payload abría, se clockeaba y no sonaba; la app (proceso de aplicación) suena por 6
+canales con un puerto Float 8 canales. **Conclusión: el audio surround tiene que salir de un proceso
+con cupo de audio, y el juego mismo es uno** (es la app en primer plano).
+
+### Lo que ya está probado en consola por radio305 (sin ptrace, sin VI-Patch)
+
+- Un bloque RWX dentro del juego: un bootstrap de un solo uso en un hueco del bss se monta en el
+  slot 0 de la vtable del wave player de radio, y el **propio hilo de audio del juego** llama a su
+  `mmap` de libkernel (`block_mapper.cpp`, `boot/boot.s`). Nunca se frena el juego: ptrace lo rompe.
+- Hook de mezcla: slot 0 de la vtable apunta a código propio que llama al original y después toca los
+  buffers de canal `[[0xDD42B98]+0x28] + id*0x400` (`mixer/mixer.c`). Una llamada por tick de 256 frames.
+- Estado legible del radio manager: emisora sintonizada `[mgr+0xF68]` (u16 sound id en +8), vehículo
+  actual `+0xF98`, radio encendida `+0x1008`. Un "dueño" por emisora para no sumar dos copias.
+- Las funciones de otras librerías del juego se resuelven desde el payload con
+  `kernel_dynlib_handle` + `kernel_dynlib_resolve` (`ps5_game_kernel.cpp`).
+
+### El juego importa sceAudioOut
+
+`gta6-menu-base/FUNCTIONS.md`: el eboot importa `sceAudioOutOpen/Output/Close/SetVolume` (GOT en
+`0xF60F880`...) además de `sceAudioOut2*`. O sea, `libSceAudioOut` está cargada en el proceso del juego.
+
+### Plan propuesto: abrir el puerto de 8 canales desde dentro del juego
+
+1. **Captura (hook de solo lectura):** el mismo slot 0 que usa radio305; para el wave player dueño de la
+   emisora sintonizada, con vehículo y radio encendida, copia ch0/ch1 a un anillo en nuestro bloque.
+   No toca los buffers del juego.
+2. **Salida:** un hilo propio en el juego (el bootstrap llama a `scePthreadCreate` igual que llama a
+   `mmap`) abre `sceAudioOutOpen(0xFF, MAIN, 0, 256, 48000, Float 8CH)` y saca el upmix.
+3. **Modo "sumar" (por defecto):** el juego sigue sacando los frontales (con ducking, pausa y volumen);
+   nuestro puerto agrega centro y traseros con un retardo de 10-20 ms (Haas), así nunca adelantan a los
+   frontales. Si el puerto no abre, no se pierde nada: el juego suena como siempre.
+4. **Modo "reemplazar" (opcional):** además pone en cero los buffers del juego y sacamos los 6 canales.
+   Se pierde ducking y volumen del juego; sirve para comparar.
+5. Fuera del vehículo, radio apagada o emisora sin dueño: fundido a silencio, el juego queda solo.
+
+Lo que no tiene precedente y hay que medir primero: crear un hilo en el juego y abrir un segundo
+puerto de audio desde su proceso. Por eso el primer hito es una sonda que solo hace eso (un tono por
+los traseros unos segundos) antes de tocar la música.
+
+Alternativa con precedente directo (VI-Patch): servicio inyectado en SceShellUI y PCM leído del juego
+por mdbg. Más piezas (inyector de OnionHEN, transporte por UDP) y 8 canales desde ShellUI tampoco está
+probado. Queda como plan B.
+
+Licencia: el código de juego de radio305 es GPL-3.0-or-later; si se reutiliza, el mod sigue siendo GPL-3.0.

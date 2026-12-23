@@ -7,9 +7,9 @@ diag.log
 wp_dump.bin
 logs/
 
-# artefactos de los tests del menu web
-mod/tests/page.html
-mod/tests/page.js
+# mod radio-surround
+mod/build/
+mod/ingame_bin.h
 
 # app Surround Test
 app/dist/

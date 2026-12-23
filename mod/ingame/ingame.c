@@ -1,0 +1,279 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Codigo que corre DENTRO de GTA VI, en nuestro bloque RWX (ver state.h).
+ * Imagen plana y autonoma: sin imports. Todo lo que necesita (direcciones del
+ * juego, funciones del sistema, configuracion) lo escribe el payload en `st`.
+ *
+ * Dos piezas:
+ *
+ *  hook()        Va en el slot 0 de la vtable del wave player de radio, como el
+ *                mixer de radio305 (ZackBeal/radio305-ps5, src/game/mixer/mixer.c).
+ *                Llama primero a lo que habia en el slot (GenerateFrame u otro mod),
+ *                y despues, si este wave player es la radio sintonizada del
+ *                vehiculo, COPIA sus dos buffers de canal a nuestro anillo. En modo
+ *                "sumar" no toca el audio del juego. La primera llamada crea el
+ *                hilo de salida.
+ *
+ *  out_thread()  Hilo propio dentro del proceso del juego, que SI tiene cupo de
+ *                audio (un payload suelto no: lo dice VI-Patch, svc/vi_radio_svc.c).
+ *                Abre sceAudioOutOpen(0xFF, MAIN, 0, 256, 48000, float 8 canales),
+ *                lee el anillo y saca centro y traseros con un upmix matricial y
+ *                retardo Haas (el mismo de la app Surround Test).
+ *
+ * Reglas: nunca leer punteros del juego que no sean el propio wave player y los
+ * globales que ya usa radio305 (mixer). El estado del vehiculo y la emisora lo
+ * lee el payload con mdbg (que no puede tirar abajo el juego) y nos da un
+ * "permiso" que vence solo: si el payload muere, a los 2 s dejamos de capturar.
+ */
+#include "state.h"
+
+typedef unsigned short u16;
+typedef unsigned char  u8;
+
+extern struct rs_state st __attribute__((visibility("hidden")));
+extern float ring[2 * RS_RING] __attribute__((visibility("hidden")));
+extern float outb[RS_GRAIN * RS_NCH] __attribute__((visibility("hidden")));
+extern float dmid[RS_DLY] __attribute__((visibility("hidden")));
+extern float dside[RS_DLY] __attribute__((visibility("hidden")));
+
+typedef rs_u64 (*fn6_t)(rs_u64, rs_u64, rs_u64, rs_u64, rs_u64, rs_u64);
+typedef int (*thread_t)(rs_u64 *tid, const void *attr, void *(*entry)(void *), void *arg, const char *name);
+typedef int (*usleep_t)(unsigned int us);
+typedef int (*init_t)(void);
+typedef int (*open_t)(int user, int type, int index, unsigned int len, unsigned int freq, unsigned int param);
+typedef int (*output_t)(int handle, const void *ptr);
+typedef int (*close_t)(int handle);
+
+#define LOAD(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define STORE(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define CAS(p, e, v) __atomic_compare_exchange_n((p), (e), (v), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+
+/* Otro wave player puede quedarse con "la radio" si el dueno no fue llamado en
+ * este numero de llamadas al slot (todas las instancias suman: 12.000-26.000 por
+ * segundo segun radio305, o sea ~0,1-0,2 s). */
+#define OWNER_STALE_CALLS 2500u
+
+static void *out_thread(void *arg);
+
+static void start_thread(void) {
+    rs_u32 z = RS_THR_NONE;
+    if (!CAS(&st.thr_flag, &z, RS_THR_CREATING)) return;
+    if (!st.fn_thread || !st.fn_open || !st.fn_output) {
+        STORE(&st.thr_flag, RS_THR_FAILED);
+        return;
+    }
+    rs_u64 tid = 0;
+    int rc = ((thread_t)st.fn_thread)(&tid, 0, out_thread, 0, "rs_surround");
+    st.thr_rc = rc;
+    STORE(&st.thr_flag, rc == 0 ? RS_THR_OK : RS_THR_FAILED);
+}
+
+__attribute__((section(".text.hook")))
+rs_u64 hook(rs_u64 a, rs_u64 b, rs_u64 c, rs_u64 d, rs_u64 e, rs_u64 f) {
+    const rs_u64 r = ((fn6_t)st.old)(a, b, c, d, e, f);
+    const rs_u32 calls = ++st.calls;
+    if (!LOAD(&st.enabled)) return r;
+    if (LOAD(&st.thr_flag) == RS_THR_NONE) start_thread();
+
+    /* permiso del payload: vence solo si el payload deja de renovarlo */
+    if (!LOAD(&st.active) || (rs_s32)(LOAD(&st.lease) - calls) <= 0) return r;
+
+    const u8 *self = (const u8 *)a;
+    if (*(const u16 *)(self + st.off_sound_id) != LOAD(&st.target)) return r;
+    st.hits++;
+
+    /* un solo wave player es "la radio" (ver radio305 mixer.c: si no, se suman copias) */
+    rs_u64 own = LOAD(&st.owner);
+    if (own != a) {
+        const int busy = own && calls - LOAD(&st.owner_seen) < OWNER_STALE_CALLS;
+        if (busy || !CAS(&st.owner, &own, a)) {
+            st.foreign++;               /* otro emisor de la misma emisora: no lo tocamos */
+            return r;
+        }
+        st.switches++;
+    }
+    STORE(&st.owner_seen, calls);
+
+    const rs_u64 mx = *(volatile const rs_u64 *)st.mixer;
+    if (!mx) return r;
+    const rs_u64 pool = *(volatile const rs_u64 *)(mx + st.pool_off);
+    if (!pool) return r;
+    const rs_u32 n = *(const u16 *)(self + 0x78);
+    st.nch_seen = n;
+    if (n == 0 || n > 8) return r;
+    const rs_u32 id0 = *(const u16 *)(self + 0x8);
+    const rs_u32 id1 = n > 1 ? *(const u16 *)(self + 0xA) : id0;
+    if (id0 == 0xFFFF || id1 == 0xFFFF) return r;
+    volatile float *b0 = (volatile float *)(pool + ((rs_u64)id0 << 10));
+    volatile float *b1 = (volatile float *)(pool + ((rs_u64)id1 << 10));
+
+    /* copia del tick al anillo (el dueno se llama una vez por tick) */
+    const rs_u32 w = st.wpos;
+    float pk = st.peak_in * 0.98f;      /* decae en ~1 s */
+    for (rs_u32 i = 0; i < RS_GRAIN; ++i) {
+        const rs_u32 k = ((w + i) & (RS_RING - 1)) * 2;
+        const float l = b0[i], rr = b1[i];
+        ((volatile float *)ring)[k] = l;
+        ((volatile float *)ring)[k + 1] = rr;
+        const float al = l < 0 ? -l : l;
+        if (al > pk) pk = al;
+    }
+    st.peak_in = pk;
+    STORE(&st.wpos, w + RS_GRAIN);
+    st.ticks++;
+
+    /* modo reemplazar: silenciar la radio del juego, solo si nuestro puerto suena */
+    if (LOAD(&st.mode) == RS_MODE_REEMPLAZAR && LOAD(&st.running) && st.open_rc > 0) {
+        for (rs_u32 ch = 0; ch < n; ++ch) {
+            const rs_u32 id = *(const u16 *)(self + 0x8 + 2 * ch);
+            if (id == 0xFFFF) continue;
+            volatile float *o = (volatile float *)(pool + ((rs_u64)id << 10));
+            for (rs_u32 i = 0; i < RS_GRAIN; ++i) o[i] = 0.0f;
+        }
+        st.zeroed++;
+    }
+    return r;
+}
+
+/* ------------------------------------------------------------ hilo de salida */
+
+static float lfe_lp(float x) {
+    const float k = 0.015585f;     /* 1 - e^(-2*pi*120/48000): ~120 Hz, dos polos */
+    st.lp1 += k * (x - st.lp1);
+    st.lp2 += k * (st.lp1 - st.lp2);
+    return st.lp2;
+}
+
+static float clampf(float v) { return v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v; }
+
+/* Arma un bloque de 256 frames x 8 canales en outb. Exportada para la prueba en la PC. */
+void rs_render(void) {
+    volatile float *o = (volatile float *)outb;
+    const rs_u32 lat = st.latency < RS_GRAIN ? RS_GRAIN : st.latency > RS_RING / 2 ? RS_RING / 2 : st.latency;
+    const rs_u32 w = LOAD(&st.wpos);
+    rs_u32 rp = st.rpos;
+    rs_u32 fill = w - rp;
+
+    if (fill > RS_RING) {                         /* nos pasaron por encima: saltar */
+        rp = w - lat, fill = lat, st.over++;
+    }
+    if (!st.playing) {
+        if (fill >= lat) st.playing = 1, st.primes++;
+    } else if (fill > lat + 4096u) {              /* muy atrasados: alcanzar */
+        rp = w - lat, fill = lat, st.over++;
+    }
+    int have = st.playing && fill >= RS_GRAIN;
+    if (st.playing && !have) st.playing = 0, st.under++;
+
+    rs_u32 d1 = st.delay, d2 = st.delay + 480u;   /* los de atras, 10 ms mas (como la app) */
+    if (d1 > RS_DLY - 1) d1 = RS_DLY - 1;
+    if (d2 > RS_DLY - 1) d2 = RS_DLY - 1;
+    const int replace = st.mode == RS_MODE_REEMPLAZAR;
+    const float m = st.master;
+    float g[RS_NCH];
+    rs_u32 map[RS_NCH];
+    for (rs_u32 k = 0; k < RS_NCH; ++k) {
+        g[k] = st.gain[k] * m;
+        map[k] = st.map[k] & 7u;
+    }
+    float pk[RS_NCH];
+    for (rs_u32 k = 0; k < RS_NCH; ++k) pk[k] = st.peak[k] * 0.98f;   /* decae en ~1 s */
+
+    float L0 = st.last[0], R0 = st.last[1];
+    float fade = st.fade;
+    rs_u32 dw = st.dly_w;
+
+    for (rs_u32 i = 0; i < RS_GRAIN; ++i) {
+        float L, R;
+        if (have) {
+            const rs_u32 k = ((rp + i) & (RS_RING - 1)) * 2;
+            L = ((volatile float *)ring)[k];
+            R = ((volatile float *)ring)[k + 1];
+            L0 = L, R0 = R;
+            fade += 1.0f / 256.0f;                /* entra en un bloque (5 ms): sin clic */
+            if (fade > 1.0f) fade = 1.0f;
+        } else {
+            fade -= 1.0f / 256.0f;                /* se corta: el ultimo frame se apaga en 5 ms */
+            if (fade < 0.0f) fade = 0.0f;
+            L = L0, R = R0;
+        }
+        L *= fade, R *= fade;
+        const float mid = (L + R) * 0.5f, side = (L - R) * 0.5f;
+        ((volatile float *)dmid)[dw] = mid;
+        ((volatile float *)dside)[dw] = side;
+        const rs_u32 r1 = (dw - d1) & (RS_DLY - 1), r2 = (dw - d2) & (RS_DLY - 1);
+        dw = (dw + 1) & (RS_DLY - 1);
+        const float m1 = ((volatile float *)dmid)[r1], s1 = ((volatile float *)dside)[r1];
+        const float m2 = ((volatile float *)dmid)[r2], s2 = ((volatile float *)dside)[r2];
+
+        float ch[RS_NCH];
+        ch[RS_FL] = replace ? L : 0.0f;
+        ch[RS_FR] = replace ? R : 0.0f;
+        ch[RS_C] = mid;
+        ch[RS_LFE] = lfe_lp(mid);
+        ch[RS_SL] = 0.6f * m1 + 0.8f * s1;
+        ch[RS_SR] = 0.6f * m1 - 0.8f * s1;
+        ch[RS_BL] = 0.6f * m2 + 0.8f * s2;
+        ch[RS_BR] = 0.6f * m2 - 0.8f * s2;
+
+        float phys[RS_NCH];
+        for (rs_u32 k = 0; k < RS_NCH; ++k) phys[k] = 0.0f;
+        for (rs_u32 k = 0; k < RS_NCH; ++k) phys[map[k]] += ch[k] * g[k];
+
+        /* tono de prueba al abrir el puerto: 440 Hz por el trasero izq. y despues el der. */
+        if (st.chime_left) {
+            const float c = st.osc_c, s = st.osc_s;
+            st.osc_c = c * 0.99834182f - s * 0.05756403f;   /* rotacion de 2*pi*440/48000 */
+            st.osc_s = s * 0.99834182f + c * 0.05756403f;
+            const rs_u32 left = st.chime_left--, total = st.chime_ms * 48u;
+            const rs_u32 pos = total - left, half = total / 2u;
+            const rs_u32 inhalf = pos < half ? pos : pos - half;
+            float env = 1.0f;
+            if (inhalf < 480u) env = (float)inhalf / 480.0f;                 /* 10 ms de subida */
+            else if (half - inhalf < 480u) env = (float)(half - inhalf) / 480.0f;
+            phys[map[pos < half ? RS_SL : RS_SR]] += st.osc_s * 0.25f * env;
+        }
+
+        for (rs_u32 k = 0; k < RS_NCH; ++k) {
+            const float v = clampf(phys[k]);
+            o[i * RS_NCH + k] = v;
+            const float a = v < 0 ? -v : v;
+            if (a > pk[k]) pk[k] = a;
+        }
+    }
+
+    if (have) STORE(&st.rpos, rp + RS_GRAIN);
+    else st.rpos = rp;
+    st.last[0] = L0, st.last[1] = R0;
+    st.fade = fade;
+    st.dly_w = dw;
+    for (rs_u32 k = 0; k < RS_NCH; ++k) st.peak[k] = pk[k];
+}
+
+static void *out_thread(void *arg) {
+    (void)arg;
+    STORE(&st.running, 1u);
+    st.init_rc = st.fn_init ? ((init_t)st.fn_init)() : 0;   /* ALREADY_INIT da igual */
+    const int h = ((open_t)st.fn_open)(0xFF, 0, 0, RS_GRAIN, 48000, st.param);
+    st.open_rc = h;
+    if (h <= 0) {
+        STORE(&st.running, 0u);
+        return 0;
+    }
+    st.osc_c = 1.0f, st.osc_s = 0.0f;
+    st.chime_left = st.chime_ms * 48u;
+    while (!LOAD(&st.quit)) {
+        rs_render();
+        const int rc = ((output_t)st.fn_output)(h, (const void *)st.out_buf);  /* bloquea ~5,3 ms */
+        st.last_out_rc = rc;
+        st.blocks++;
+        if (rc < 0) {
+            st.out_err++;
+            if (st.fn_usleep) ((usleep_t)st.fn_usleep)(5333);
+        }
+    }
+    if (st.fn_close) ((close_t)st.fn_close)(h);
+    st.open_rc = 0;
+    STORE(&st.running, 0u);
+    return 0;
+}

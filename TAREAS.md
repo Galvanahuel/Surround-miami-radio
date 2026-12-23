@@ -57,5 +57,14 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Configurar los traseros como large en el receiver o probarlos con el tono de 120 Hz
 - [ ] Convertir shadows.mp3 (es un M4A/AAC) a MP3 o FLAC
 - [ ] Decidir si la app debe reproducir M4A/AAC (libfaad de pacbrew + demuxer MP4)
+- [ ] Mod: sonda en el juego (bloque, hilo propio y puerto 8ch con un tono por los traseros)
+- [ ] Mod: capturar la radio sintonizada en el hook y sumar centro y traseros con retardo
+- [ ] Mod: menu web para ganancias, retardo y modo sumar o reemplazar
+- [ ] Mod: probar que pasa con la pausa, el ducking y al bajar del auto
+- [ ] Bajar el artefacto radio-surround de Actions y cargar radio-surround.elf con PLDMGR
+- [ ] Abrir GTA VI y confirmar el pitido por los traseros (puerto de 8 canales dentro del juego)
+- [ ] Manejar con la radio puesta y mandar estado.txt y surround.log de /data/radio-surround
+- [ ] Ajustar retardo_ms y ganancias de config.txt a oido (se relee solo con el juego abierto)
+- [ ] Mod: seguir el volumen de musica del juego en los traseros (hoy en sumar no lo sigue)
 
 ## Completadas
