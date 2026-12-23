@@ -12,8 +12,11 @@ mod pone el audio **dentro del juego**:
    radio305) copia el estéreo de la emisora sintonizada a un anillo. En el modo `sumar` no toca el
    audio del juego.
 2. **Hilo de salida propio, dentro del juego.** Abre un puerto float de 8 canales, el mismo
-   formato que sonó en la app Surround Test, y saca el centro y los traseros con el upmix de la app:
-   el mid retardado ± el side, con retardo Haas.
+   formato que sonó en la app Surround Test, y saca el centro y los traseros con una de las dos
+   mezclas de la app: **todos los parlantes** (cada lado igual en los laterales y traseros, por
+   defecto) o **envolvente** (matriz mid ± side). El hilo lee el anillo a un ritmo que se ajusta
+   solo (±2 %) para mantener fijo el atraso, unos 13 ms. Así los traseros no quedan corridos ni
+   suenan con eco.
 3. **El payload** instala todo sin frenar el juego, con el bootstrap de radio305: el propio hilo de
    audio del juego llama a su `mmap`. Después queda vigilando cada 20 ms si estás en un vehículo y
    qué emisora está sintonizada. Si el payload muere, el hook deja de capturar solo a los pocos
@@ -36,11 +39,32 @@ nada.
 Si usás VI-Patch, cargalo **antes** que este mod: VI-Patch revisa el slot 0 al arrancar y apaga su
 parte de radio si ya lo encuentra cambiado.
 
+## Menú desde el celular
+
+Con el payload cargado, abrí en el navegador del celular (en la misma red que la PS5)
+**`http://IP-DE-LA-PS5:8080`**. El aviso de la consola trae la dirección exacta. Desde ahí, en
+tiempo real:
+
+- **Modo:** sumar o reemplazar. **Mezcla:** todos los parlantes o envolvente.
+- **Atraso:** `Buffer` (latencia_ms) y `Retardo extra` (retardo_ms). Si escuchás eco, bajá los
+  dos. Si hay cortes, subí el buffer.
+- Volumen general y por grupo de parlantes, mapa de canales, pitido de prueba y botón de apagado.
+- Estado en vivo: si estás en un vehículo, la emisora, si el puerto abrió y los picos de los 8
+  canales.
+
+Los cambios se guardan en `config.txt`.
+
+### Actualizar a una versión nueva
+
+La parte que vive dentro del juego no se puede reemplazar con el juego abierto. Para pasar de una
+versión a otra, **reiniciá la consola**, cargá el `.elf` nuevo y abrí el juego. Si cargás una
+versión distinta sobre un juego que ya tiene la vieja, el aviso dice "reinicia el juego".
+
 ## Archivos en la consola (`/data/radio-surround`)
 
 | Archivo | Qué es |
 |---|---|
-| `config.txt` | La configuración. Se crea la primera vez y se relee sola cada 2 s, así que se puede editar por FTP con el juego abierto. |
+| `config.txt` | La configuración. Se crea la primera vez y se relee sola cada 2 s. Lo más cómodo es cambiarla desde el menú web. Una config de la versión 1 se migra sola: conserva modo, volúmenes y mapa, y toma los atrasos nuevos. |
 | `estado.txt` | Contadores cada segundo: hook, hilo, `sceAudioOutOpen`, picos por canal. |
 | `surround.log` | El log de esta sesión (`surround.prev.log` es el de la anterior). |
 
@@ -49,10 +73,11 @@ parte de radio si ya lo encuentra cambiado.
 | Clave | Por defecto | Qué hace |
 |---|---|---|
 | `modo` | `sumar` | `sumar`: el juego saca los frontales y el mod agrega el resto. `reemplazar`: se silencia la radio del juego y el mod saca los 6 canales (se pierden el ducking y el volumen del juego). |
+| `mezcla` | `todos` | `todos`: el izquierdo va a los dos parlantes izquierdos de atrás y el derecho a los dos derechos (lo que mejor sonó en la app). `envolvente`: matriz mid ± side, como "Upmix matriz" de la app. |
 | `volumen` | 0.8 | Ganancia general del mod. |
 | `frontales`, `centro`, `lfe`, `laterales`, `traseros` | 1.0, 0.8, 0.0, 0.9, 0.9 | Ganancia por canal. `frontales` solo se usa en `reemplazar`. |
-| `retardo_ms` | 15 | Retardo de los traseros. Si la música parece venir de atrás, subilo; si suena con eco, bajalo. |
-| `latencia_ms` | 21 | Audio que se junta antes de sonar. Si hay cortes, subilo. |
+| `retardo_ms` | 0 | Retardo extra de laterales y traseros (0–60). Con 0 no hay eco. Subilo solo si la música parece venir de atrás. |
+| `latencia_ms` | 13 | Audio que se junta antes de sonar (6–80). Cuanto más bajo, menos atraso. Si hay cortes, subilo. |
 | `tono_ms` | 400 | El pitido de prueba al abrir el puerto (0 = sin pitido). |
 | `mapa` | `0,1,2,3,4,5,6,7` | Canal lógico → índice físico, en el orden FL,FR,C,LFE,SL,SR,BL,BR (el de la app Surround Test). |
 | `exigir_radio` | 0 | 1 = capturar solo si `radio_mgr+0x1008` dice radio encendida (ese dato todavía no está confirmado). |

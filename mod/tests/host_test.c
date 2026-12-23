@@ -82,12 +82,24 @@ static int fake_open(int user, int type, int index, unsigned len, unsigned freq,
 #define MAXBLK 4000
 static float sent[MAXBLK][RS_GRAIN * RS_NCH];
 static int nsent, stop_after;
+static int extra_every;                 /* !=0: un tick extra cada N bloques (reloj del juego mas rapido) */
+static int skip_every;
+static int burst;                       /* !=0: los ticks llegan de a dos, cada dos bloques */                  /* !=0: un tick menos cada N bloques (mas lento) */
+static unsigned fill_min = 0xFFFFFFFFu, fill_max;
 static int fake_output(int h, const void *p) {
     CHECK(h == 0x20000000, "handle");
     if (nsent < MAXBLK) memcpy(sent[nsent], p, sizeof sent[0]);
     nsent++;
     /* entre bloque y bloque el juego genera un tick de la radio */
-    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    if (burst) {
+        if (nsent % 2 == 0) { hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); }
+    } else if (!(skip_every && nsent % skip_every == 0)) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    if (extra_every && nsent % extra_every == 0) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    if (nsent > stop_after / 2) {
+        unsigned f = st.wpos - st.rpos;
+        if (f < fill_min) fill_min = f;
+        if (f > fill_max) fill_max = f;
+    }
     if (nsent >= stop_after) st.quit = 1;
     return 256;
 }
@@ -237,6 +249,58 @@ int main(void) {
     for (int b = 45; b < 70; b++) for (int i = 0; i < 256; i++) a5 = fmaxf(a5, fabsf(at(b, i, 5)));
     CHECK(a6 > 0.2f && a4 < 1e-6f && a5 > 0.2f, "tono: indice 6 %f, 4 %f, 5 %f", a6, a4, a5);
     CHECK(fabsf(at(79, 0, 6)) < 1e-6f && fabsf(at(79, 0, 5)) < 1e-6f, "el tono no termino");
+
+    /* 8. mezcla "todos los parlantes": los traseros son L y R tal cual, con el retardo */
+    setup(RS_MODE_SUMAR);
+    st.chime_ms = 0;
+    st.mix = RS_MIX_TODOS;
+    st.delay = 0;
+    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    stop_after = 60;
+    thread_entry(0);
+    {
+        float d = 0, lvl = 0;
+        for (int b = 30; b < 60; b++)
+            for (int i = 0; i < 256; i++) {
+                float c = at(b, i, RS_C), sl = at(b, i, RS_SL), sr = at(b, i, RS_SR);
+                /* C = (L+R)/2 del mismo frame, y SL/SR = L/R: (SL+SR)/2 tiene que dar C */
+                d = fmaxf(d, fabsf((sl + sr) * 0.5f - c));
+                d = fmaxf(d, fabsf(at(b, i, RS_BL) - sl) + fabsf(at(b, i, RS_BR) - sr));
+                lvl = fmaxf(lvl, fabsf(sl));
+            }
+        CHECK(d < 1e-5f && lvl > 0.3f, "mezcla todos: diferencia %f, nivel %f", d, lvl);
+    }
+
+    /* 9. el atraso no deriva: reloj del juego 1%% mas rapido o mas lento que el puerto */
+    for (int dir = 0; dir < 2; dir++) {
+        setup(RS_MODE_SUMAR);
+        st.chime_ms = 0;
+        st.latency = 640;            /* el minimo que aguanta un tick tarde */
+        extra_every = dir == 0 ? 100 : 0;
+        skip_every = dir == 1 ? 100 : 0;
+        fill_min = 0xFFFFFFFFu, fill_max = 0;
+        hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+        stop_after = 3000;               /* 16 s */
+        thread_entry(0);
+        CHECK(st.over == 0 && st.under == 0, "deriva %s: saltos %u, faltantes %u", dir ? "lenta" : "rapida", st.over, st.under);
+        CHECK(fill_max < 640 + 600 && fill_min + 0u >= 256, "deriva %s: el anillo fue de %u a %u frames (objetivo 640)",
+              dir ? "lenta" : "rapida", fill_min, fill_max);
+        printf("deriva %s: anillo entre %u y %u frames, velocidad %.4f\n", dir ? "lenta " : "rapida", fill_min, fill_max, st.step);
+    }
+    extra_every = skip_every = 0;
+
+    /* 10. ticks en rafaga (el juego genera de a dos): sin cortes ni saltos */
+    setup(RS_MODE_SUMAR);
+    st.chime_ms = 0;
+    st.latency = 640;
+    burst = 1;
+    fill_min = 0xFFFFFFFFu, fill_max = 0;
+    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    stop_after = 2000;
+    thread_entry(0);
+    burst = 0;
+    CHECK(st.over == 0 && st.under == 0, "rafagas: saltos %u, faltantes %u", st.over, st.under);
+    printf("rafagas: anillo entre %u y %u frames\n", fill_min, fill_max);
 
     printf("%s (%d fallas)\n", fails ? "MAL" : "todo bien", fails);
     return fails != 0;

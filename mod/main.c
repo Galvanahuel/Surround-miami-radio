@@ -46,6 +46,7 @@
 #include "ingame/state.h"
 #include "ingame/boot_bin.h"
 #include "ingame_bin.h"
+#include "web.h"
 
 #define BUILD      __DATE__ " " __TIME__
 #define TITLE      "PPSA38500"
@@ -55,6 +56,7 @@
 #define CFG_       DIR_ "/config.txt"
 #define STATUS_    DIR_ "/estado.txt"
 #define LOCK_PORT  47995
+#define WEB_PORT   8080
 
 // ------------------------------------------------- GTA VI PPSA38500 01.002.001
 // Offsets relativos al modulo, del export de firmas de radio305
@@ -231,52 +233,21 @@ static const char *const k_libaudio[] = {"libSceAudioOut.sprx", NULL};
 
 // ------------------------------------------------------------------- config
 
+#define CFG_VERSION 2   // sube cuando cambian los valores por defecto: la config vieja se reescribe
+
 struct cfg {
-    uint32_t mode, chime_ms, delay_ms, latency_ms, need_radio_on, off;
+    uint32_t mode, mix, chime_ms, delay_ms, latency_ms, need_radio_on, off;
     float master, gain[RS_NCH];
     uint32_t map[RS_NCH];
 };
 static struct cfg g_cfg;
 static time_t g_cfg_mtime;
 
-static const char k_default_cfg[] =
-    "# radio-surround: se relee solo cada 2 segundos, se puede editar por FTP.\n"
-    "\n"
-    "# sumar: el juego saca los frontales (con su volumen, pausa y ducking) y el\n"
-    "#        mod agrega centro y traseros.\n"
-    "# reemplazar: se silencia la radio del juego y el mod saca los 6 canales.\n"
-    "modo=sumar\n"
-    "\n"
-    "volumen=0.8\n"
-    "frontales=1.0\n"
-    "centro=0.8\n"
-    "lfe=0.0\n"
-    "laterales=0.9\n"
-    "traseros=0.9\n"
-    "\n"
-    "# Retardo de los traseros respecto del original (efecto Haas). Si el sonido\n"
-    "# parece venir de atras, subilo; si se oye eco, bajalo.\n"
-    "retardo_ms=15\n"
-    "# Audio que se junta antes de empezar a sonar (si hay cortes, subilo).\n"
-    "latencia_ms=21\n"
-    "\n"
-    "# Tono de prueba por los traseros al abrir el puerto (0 = sin tono).\n"
-    "tono_ms=400\n"
-    "\n"
-    "# Canal logico -> indice fisico. Orden: FL,FR,C,LFE,SL,SR,BL,BR\n"
-    "# (el mismo de la app Surround Test).\n"
-    "mapa=0,1,2,3,4,5,6,7\n"
-    "\n"
-    "# 1 = solo con la radio encendida segun radio_mgr+0x1008 (dato sin confirmar).\n"
-    "exigir_radio=0\n"
-    "\n"
-    "# 1 = apagar el mod (el juego vuelve a sonar normal).\n"
-    "apagar=0\n";
-
 static void cfg_defaults(struct cfg *c) {
     memset(c, 0, sizeof *c);
     c->mode = RS_MODE_SUMAR;
-    c->chime_ms = 400, c->delay_ms = 15, c->latency_ms = 21;
+    c->mix = RS_MIX_TODOS;          // el que mejor sono en la app
+    c->chime_ms = 400, c->delay_ms = 0, c->latency_ms = 13;
     c->master = 0.8f;
     const float g[RS_NCH] = {1.0f, 1.0f, 0.8f, 0.0f, 0.9f, 0.9f, 0.9f, 0.9f};
     for (unsigned k = 0; k < RS_NCH; k++) c->gain[k] = g[k], c->map[k] = k;
@@ -284,74 +255,148 @@ static void cfg_defaults(struct cfg *c) {
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static void cfg_parse(struct cfg *c, char *text) {
+// Una clave de config.txt o del menu web. Devuelve 1 si la conoce.
+static int cfg_set(struct cfg *c, const char *k, const char *v) {
+    float f = (float)atof(v);
+    if (!strcmp(k, "modo")) c->mode = !strncasecmp(v, "reemplazar", 10) ? RS_MODE_REEMPLAZAR : RS_MODE_SUMAR;
+    else if (!strcmp(k, "mezcla")) c->mix = !strncasecmp(v, "envolvente", 10) ? RS_MIX_ENVOLVENTE : RS_MIX_TODOS;
+    else if (!strcmp(k, "volumen")) c->master = clampf(f, 0, 2);
+    else if (!strcmp(k, "frontales")) c->gain[RS_FL] = c->gain[RS_FR] = clampf(f, 0, 2);
+    else if (!strcmp(k, "centro")) c->gain[RS_C] = clampf(f, 0, 2);
+    else if (!strcmp(k, "lfe")) c->gain[RS_LFE] = clampf(f, 0, 2);
+    else if (!strcmp(k, "laterales")) c->gain[RS_SL] = c->gain[RS_SR] = clampf(f, 0, 2);
+    else if (!strcmp(k, "traseros")) c->gain[RS_BL] = c->gain[RS_BR] = clampf(f, 0, 2);
+    else if (!strcmp(k, "retardo_ms")) c->delay_ms = (uint32_t)clampf(f, 0, 60);
+    else if (!strcmp(k, "latencia_ms")) c->latency_ms = (uint32_t)clampf(f, 6, 80);
+    else if (!strcmp(k, "tono_ms")) c->chime_ms = (uint32_t)clampf(f, 0, 3000);
+    else if (!strcmp(k, "exigir_radio")) c->need_radio_on = atoi(v) != 0;
+    else if (!strcmp(k, "apagar")) c->off = atoi(v) != 0;
+    else if (!strcmp(k, "mapa")) {
+        uint32_t m[RS_NCH];
+        unsigned n = 0;
+        for (const char *p = v; *p && n < RS_NCH;) {
+            while (*p == ' ' || *p == ',') p++;
+            if (*p < '0' || *p > '7') break;
+            m[n++] = (uint32_t)(*p - '0');
+            p++;
+        }
+        if (n == RS_NCH) memcpy(c->map, m, sizeof m);
+        else L("config: mapa invalido (hacen falta 8 indices de 0 a 7): %s", v);
+    } else return 0;
+    return 1;
+}
+
+// Devuelve la version de la config (0 si no la dice).
+static int cfg_parse(struct cfg *c, char *text) {
+    int ver = 0;
     for (char *line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n")) {
         while (*line == ' ' || *line == '\t') line++;
         if (*line == '#' || !*line) continue;
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = 0;
-        const char *k = line, *v = eq + 1;
-        float f = (float)atof(v);
-        if (!strcmp(k, "modo")) c->mode = !strncasecmp(v, "reemplazar", 10) ? RS_MODE_REEMPLAZAR : RS_MODE_SUMAR;
-        else if (!strcmp(k, "volumen")) c->master = clampf(f, 0, 2);
-        else if (!strcmp(k, "frontales")) c->gain[RS_FL] = c->gain[RS_FR] = clampf(f, 0, 2);
-        else if (!strcmp(k, "centro")) c->gain[RS_C] = clampf(f, 0, 2);
-        else if (!strcmp(k, "lfe")) c->gain[RS_LFE] = clampf(f, 0, 2);
-        else if (!strcmp(k, "laterales")) c->gain[RS_SL] = c->gain[RS_SR] = clampf(f, 0, 2);
-        else if (!strcmp(k, "traseros")) c->gain[RS_BL] = c->gain[RS_BR] = clampf(f, 0, 2);
-        else if (!strcmp(k, "retardo_ms")) c->delay_ms = (uint32_t)clampf(f, 0, 70);
-        else if (!strcmp(k, "latencia_ms")) c->latency_ms = (uint32_t)clampf(f, 6, 80);
-        else if (!strcmp(k, "tono_ms")) c->chime_ms = (uint32_t)clampf(f, 0, 3000);
-        else if (!strcmp(k, "exigir_radio")) c->need_radio_on = atoi(v) != 0;
-        else if (!strcmp(k, "apagar")) c->off = atoi(v) != 0;
-        else if (!strcmp(k, "mapa")) {
-            uint32_t m[RS_NCH];
-            unsigned n = 0;
-            for (const char *p = v; *p && n < RS_NCH;) {
-                while (*p == ' ' || *p == ',') p++;
-                if (*p < '0' || *p > '7') break;
-                m[n++] = (uint32_t)(*p - '0');
-                p++;
-            }
-            if (n == RS_NCH) memcpy(c->map, m, sizeof m);
-            else L("config: mapa invalido (hacen falta 8 indices de 0 a 7): %s", v);
-        }
+        if (!strcmp(line, "version")) ver = atoi(eq + 1);
+        else cfg_set(c, line, eq + 1);
     }
+    return ver;
+}
+
+static void cfg_log(const char *why) {
+    const struct cfg *c = &g_cfg;
+    L("config (%s): modo %s, mezcla %s, volumen %.2f, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
+      "retardo %u ms, latencia %u ms, tono %u ms, mapa %u%u%u%u%u%u%u%u, exigir_radio %u, apagar %u",
+      why, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar", c->mix == RS_MIX_TODOS ? "todos" : "envolvente",
+      c->master, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
+      c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2], c->map[3], c->map[4], c->map[5],
+      c->map[6], c->map[7], c->need_radio_on, c->off);
+}
+
+// Escribe config.txt con los valores actuales (el menu web guarda solo).
+static void cfg_save(void) {
+    const struct cfg *c = &g_cfg;
+    char b[2048];
+    int n = snprintf(b, sizeof b,
+        "# radio-surround. Se cambia desde el menu web (http://IP-DE-LA-PS5:8080) o a mano:\n"
+        "# se relee sola cada 2 segundos.\n"
+        "version=%d\n"
+        "\n"
+        "# sumar: el juego saca los frontales (con su volumen, pausa y ducking) y el\n"
+        "#        mod agrega centro y traseros.\n"
+        "# reemplazar: se silencia la radio del juego y el mod saca todos los canales.\n"
+        "modo=%s\n"
+        "# todos: L y R tal cual en los traseros. envolvente: mid +- side (mas abierto).\n"
+        "mezcla=%s\n"
+        "\n"
+        "volumen=%.2f\nfrontales=%.2f\ncentro=%.2f\nlfe=%.2f\nlaterales=%.2f\ntraseros=%.2f\n"
+        "\n"
+        "# Retardo extra de los traseros (0 = ninguno). Si se oye eco, bajalo.\n"
+        "retardo_ms=%u\n"
+        "# Audio que se junta antes de sonar: menos = menos atraso; si hay cortes, subilo.\n"
+        "latencia_ms=%u\n"
+        "\n"
+        "# Tono de prueba por los traseros al abrir el puerto (0 = sin tono).\n"
+        "tono_ms=%u\n"
+        "\n"
+        "# Canal logico -> indice fisico. Orden: FL,FR,C,LFE,SL,SR,BL,BR\n"
+        "mapa=%u,%u,%u,%u,%u,%u,%u,%u\n"
+        "\n"
+        "# 1 = solo con la radio encendida segun radio_mgr+0x1008 (dato sin confirmar).\n"
+        "exigir_radio=%u\n"
+        "# 1 = apagar el mod (el juego vuelve a sonar normal).\n"
+        "apagar=%u\n",
+        CFG_VERSION, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->master, c->gain[RS_FL], c->gain[RS_C], c->gain[RS_LFE],
+        c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
+        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->need_radio_on, c->off);
+    int fd = open(CFG_ ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) { L("config: no se pudo escribir (%d)", errno); return; }
+    write(fd, b, (size_t)n);
+    close(fd);
+    rename(CFG_ ".tmp", CFG_);
+    struct stat sb;
+    if (stat(CFG_, &sb) == 0) g_cfg_mtime = sb.st_mtime;   // no releer lo que acabamos de escribir
 }
 
 // Devuelve 1 si la config cambio (o es la primera vez).
 static int cfg_load(void) {
     struct stat sb;
     if (stat(CFG_, &sb) != 0) {
-        int fd = open(CFG_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (fd >= 0) { write(fd, k_default_cfg, sizeof k_default_cfg - 1); close(fd); }
-        if (stat(CFG_, &sb) != 0) {
-            if (g_cfg_mtime == 0) { cfg_defaults(&g_cfg); g_cfg_mtime = 1; return 1; }
-            return 0;
-        }
+        if (g_cfg_mtime == 0) cfg_defaults(&g_cfg);
+        cfg_save();
         L("config: no existia, escribi %s con los valores por defecto", CFG_);
+        if (g_cfg_mtime == 0) g_cfg_mtime = 1;
+        return 1;
     }
     if (sb.st_mtime == g_cfg_mtime) return 0;
     g_cfg_mtime = sb.st_mtime;
     struct cfg c;
     cfg_defaults(&c);
+    int ver = 0;
     int fd = open(CFG_, O_RDONLY);
     if (fd >= 0) {
         char *buf = calloc(1, 8192);
         if (buf) {
             read(fd, buf, 8191);
-            cfg_parse(&c, buf);
+            ver = cfg_parse(&c, buf);
             free(buf);
         }
         close(fd);
     }
+    if (ver < CFG_VERSION) {
+        // Config de una version anterior: valores por defecto nuevos (menos atraso,
+        // mezcla "todos"); se conservan volumen, ganancias y mapa.
+        struct cfg d;
+        cfg_defaults(&d);
+        d.mode = c.mode, d.master = c.master, d.off = c.off, d.need_radio_on = c.need_radio_on;
+        memcpy(d.gain, c.gain, sizeof d.gain);
+        memcpy(d.map, c.map, sizeof d.map);
+        g_cfg = d;
+        cfg_save();
+        cfg_log("migrada a la version nueva");
+        return 1;
+    }
     g_cfg = c;
-    L("config: modo %s, volumen %.2f, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, retardo %u ms, "
-      "latencia %u ms, tono %u ms, mapa %u%u%u%u%u%u%u%u, exigir_radio %u, apagar %u",
-      c.mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar", c.master, c.gain[0], c.gain[1], c.gain[2], c.gain[3],
-      c.gain[4], c.gain[5], c.gain[6], c.gain[7], c.delay_ms, c.latency_ms, c.chime_ms, c.map[0], c.map[1], c.map[2],
-      c.map[3], c.map[4], c.map[5], c.map[6], c.map[7], c.need_radio_on, c.off);
+    cfg_log("leida");
     return 1;
 }
 
@@ -473,6 +518,7 @@ static int boot_map(uint64_t block, int *retry) {
 static void cfg_to_state(struct rs_state *s, const struct cfg *c) {
     s->enabled = c->off ? 0 : 1;
     s->mode = c->mode;
+    s->mix = c->mix;
     s->chime_ms = c->chime_ms;
     s->delay = c->delay_ms * 48u;
     s->latency = c->latency_ms * 48u;
@@ -488,6 +534,7 @@ static void push_cfg(void) {
     memset(&s, 0, sizeof s);
     cfg_to_state(&s, &g_cfg);
     wr(SVA(mode), &s.mode, 4);
+    wr(SVA(mix), &s.mix, 4);
     wr(SVA(chime_ms), &s.chime_ms, 4);
     wr(SVA(delay), &s.delay, 4);
     wr(SVA(latency), &s.latency, 4);
@@ -669,6 +716,197 @@ static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, ui
     if (fd >= 0) { write(fd, b, n); close(fd); }
 }
 
+// ------------------------------------------------------------- menu web
+
+static const char *g_phase = "esperando GTA VI";
+static struct rs_state g_snap;          // ultima lectura del estado en el juego
+static int g_snap_ok;
+static uint64_t g_veh;
+static uint32_t g_sound = 0xFFFF, g_active;
+static int g_srv = -1;
+
+static void http_start(void) {
+    g_srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_srv < 0) { L("sin socket para el menu web"); return; }
+    int on = 1;
+    setsockopt(g_srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(WEB_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(g_srv, (struct sockaddr *)&a, sizeof a) != 0) {
+        L("el puerto %d esta ocupado: sin menu web", WEB_PORT);
+        close(g_srv);
+        g_srv = -1;
+        return;
+    }
+    listen(g_srv, 4);
+    fcntl(g_srv, F_SETFL, fcntl(g_srv, F_GETFL, 0) | O_NONBLOCK);
+    // La IP de la consola: un socket UDP "conectado" no manda nada, solo fija la ruta.
+    char ip[32] = "IP-DE-LA-PS5";
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u >= 0) {
+        struct sockaddr_in r, me;
+        memset(&r, 0, sizeof r);
+        r.sin_family = AF_INET;
+        r.sin_port = htons(53);
+        r.sin_addr.s_addr = htonl(0x08080808);
+        socklen_t ml = sizeof me;
+        if (connect(u, (struct sockaddr *)&r, sizeof r) == 0 && getsockname(u, (struct sockaddr *)&me, &ml) == 0) {
+            uint32_t h = ntohl(me.sin_addr.s_addr);
+            snprintf(ip, sizeof ip, "%u.%u.%u.%u", (h >> 24) & 255, (h >> 16) & 255, (h >> 8) & 255, h & 255);
+        }
+        close(u);
+    }
+    L("menu web en http://%s:%d", ip, WEB_PORT);
+    notify("Radio surround: menu en http://%s:%d", ip, WEB_PORT);
+}
+
+static void send_all(int c, const char *b, size_t n) {
+    for (size_t o = 0; o < n;) {
+        ssize_t w = send(c, b + o, n - o, 0);
+        if (w <= 0) break;
+        o += (size_t)w;
+    }
+}
+
+static void respond(int c, const char *ctype, const char *body, size_t n) {
+    char h[192];
+    int hn = snprintf(h, sizeof h,
+                      "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                      "Cache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, n);
+    send_all(c, h, (size_t)hn);
+    send_all(c, body, n);
+}
+
+static void urldec(char *s) {
+    char *o = s;
+    for (char *p = s; *p; p++) {
+        if (*p == '%' && p[1] && p[2]) {
+            char hx[3] = {p[1], p[2], 0};
+            *o++ = (char)strtol(hx, NULL, 16);
+            p += 2;
+        } else *o++ = *p == '+' ? ' ' : *p;
+    }
+    *o = 0;
+}
+
+static int state_json(char *j, size_t cap) {
+    const struct cfg *c = &g_cfg;
+    const struct rs_state *s = &g_snap;
+    const int ok = g_snap_ok && g_block;
+    char port[48];
+    if (!ok) snprintf(port, sizeof port, "sin instalar");
+    else if (s->open_rc > 0) snprintf(port, sizeof port, "abierto");
+    else if (s->thr_flag == RS_THR_FAILED || s->open_rc < 0) snprintf(port, sizeof port, "error %#x", (unsigned)s->open_rc);
+    else snprintf(port, sizeof port, "abriendo");
+    const float fill_ms = ok ? (float)(int)(s->wpos - s->rpos) / 48.0f : 0.0f;
+    return snprintf(j, cap,
+        "{\"build\":\"%s\",\"fase\":\"%s\",\"instalado\":%d,"
+        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%.2f,\"frontales\":%.2f,\"centro\":%.2f,"
+        "\"lfe\":%.2f,\"laterales\":%.2f,\"traseros\":%.2f,\"retardo_ms\":%u,\"latencia_ms\":%u,\"tono_ms\":%u,"
+        "\"mapa\":[%u,%u,%u,%u,%u,%u,%u,%u],\"apagar\":%u},"
+        "\"juego\":{\"vehiculo\":%d,\"emisora\":%u,\"activo\":%u},"
+        "\"hilo\":{\"puerto\":\"%s\",\"abierto\":%d,\"bloques\":%u,\"faltantes\":%u,\"saltos\":%u,"
+        "\"anillo_ms\":%.1f,\"velocidad\":%.4f},"
+        "\"radio\":%.3f,\"picos\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}",
+        BUILD, g_phase, ok, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->master, c->gain[RS_FL], c->gain[RS_C], c->gain[RS_LFE],
+        c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
+        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->off, g_veh != 0, g_sound, g_active, port,
+        ok && s->open_rc > 0, ok ? s->blocks : 0, ok ? s->under : 0, ok ? s->over : 0, fill_ms,
+        ok ? s->step : 1.0f, ok ? s->peak_in : 0.0f, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4],
+        s->peak[5], s->peak[6], s->peak[7]);
+}
+
+
+static void http_poll(void) {
+    if (g_srv < 0) return;
+    int c = accept(g_srv, NULL, NULL);
+    if (c < 0) return;
+    // En FreeBSD el socket aceptado hereda O_NONBLOCK: volverlo bloqueante, con tope.
+    int fl = fcntl(c, F_GETFL, 0);
+    if (fl >= 0) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tv = {0, 150000};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+    char req[2048];
+    ssize_t n = recv(c, req, sizeof req - 1, 0);
+    if (n <= 0) { close(c); return; }
+    req[n] = 0;
+    char *path = strchr(req, ' ');
+    if (!path) { close(c); return; }
+    path++;
+    char *sp = strchr(path, ' ');
+    if (sp) *sp = 0;
+    char *q = strchr(path, '?');
+    if (q) *q++ = 0;
+
+    char j[2048];
+    if (!strcmp(path, "/api/state")) {
+        int jn = state_json(j, sizeof j);
+        respond(c, "application/json", j, (size_t)(jn < (int)sizeof j ? jn : (int)sizeof j - 1));
+    } else if (!strcmp(path, "/api/set")) {
+        char log[256] = "";
+        size_t ln = 0;
+        char *save = NULL;
+        for (char *tok = q ? strtok_r(q, "&", &save) : NULL; tok; tok = strtok_r(NULL, "&", &save)) {
+            char *eq = strchr(tok, '=');
+            if (!eq) continue;
+            *eq = 0;
+            urldec(eq + 1);
+            if (cfg_set(&g_cfg, tok, eq + 1) && ln < sizeof log - 40)
+                ln += (size_t)snprintf(log + ln, sizeof log - ln, " %s=%s", tok, eq + 1);
+        }
+        L("menu:%s", log);
+        if (g_block) push_cfg();
+        cfg_save();
+        int jn = state_json(j, sizeof j);
+        respond(c, "application/json", j, (size_t)(jn < (int)sizeof j ? jn : (int)sizeof j - 1));
+    } else if (!strcmp(path, "/api/tono")) {
+        if (g_block) {
+            const uint32_t left = (g_cfg.chime_ms ? g_cfg.chime_ms : 400) * 48u;
+            if (!g_cfg.chime_ms) wr(SVA(chime_ms), &(uint32_t){400}, 4);
+            wr(SVA(chime_left), &left, 4);
+        }
+        respond(c, "application/json", "{\"ok\":1}", 8);
+    } else if (!strcmp(path, "/api/log")) {
+        static char lb[16384];
+        size_t ln = 0;
+        int fd = open(LOG_, O_RDONLY);
+        if (fd >= 0) {
+            off_t sz = lseek(fd, 0, SEEK_END);
+            lseek(fd, sz > (off_t)sizeof lb - 1 ? sz - (off_t)sizeof lb + 1 : 0, SEEK_SET);
+            ssize_t r = read(fd, lb, sizeof lb - 1);
+            ln = r > 0 ? (size_t)r : 0;
+            close(fd);
+        }
+        respond(c, "text/plain; charset=utf-8", lb, ln);
+    } else if (!strcmp(path, "/api/salir")) {
+        // Para cargar una version nueva del payload sin reiniciar la consola. El hook
+        // queda en el juego y deja de capturar solo cuando vence el permiso.
+        respond(c, "application/json", "{\"ok\":1}", 8);
+        close(c);
+        L("salida pedida desde el menu web");
+        usleep(150000);
+        _exit(0);
+    } else {
+        respond(c, "text/html; charset=utf-8", RS_PAGE, sizeof RS_PAGE - 1);
+    }
+    close(c);
+}
+
+// Espera atendiendo el menu web.
+static void idle_s(double secs) {
+    const double end = now_s() + secs;
+    do {
+        http_poll();
+        usleep(20000);
+    } while (now_s() < end);
+}
+
 // Corre mientras el juego viva. Devuelve cuando el juego se cerro.
 static void watch(void) {
     struct rs_state s, prev;
@@ -702,6 +940,7 @@ static void watch(void) {
         if (target != last_target || active != last_active || on != last_on)
             L("vehiculo %#lx, radio %u, emisora %u -> %s", veh, on, target, active ? "capturando" : "en espera");
         last_target = target, last_active = active, last_on = on;
+        g_veh = veh, g_sound = target, g_active = active;
         uint32_t calls = 0;
         rd(SVA(calls), &calls, 4);
         const uint32_t lease = calls + LEASE_CALLS;
@@ -716,6 +955,7 @@ static void watch(void) {
             next_status = t + 1;
             if (rd(g_block + RS_OFF_STATE, &s, sizeof s)) {
                 write_status(&s, veh, on, sound);
+                g_snap = s, g_snap_ok = 1;
                 if (s.thr_flag != prev.thr_flag || s.open_rc != prev.open_rc || s.init_rc != prev.init_rc)
                     L("hilo %s (rc %d), sceAudioOutInit %#x, sceAudioOutOpen %#x", thr_name(s.thr_flag), s.thr_rc,
                       (unsigned)s.init_rc, (unsigned)s.open_rc);
@@ -737,6 +977,7 @@ static void watch(void) {
                 prev = s;
             }
         }
+        http_poll();
         usleep(20000);
     }
 }
@@ -782,10 +1023,14 @@ int main(void) {
     }
     cfg_load();
     notify("Radio surround cargado: abri GTA VI y subite a un auto");
+    http_start();
 
     for (;;) {
+        g_phase = "esperando GTA VI";
+        g_snap_ok = 0, g_veh = 0, g_sound = 0xFFFF, g_active = 0;
         g_pid = find_game();
-        if (g_pid <= 0) { sleep_s(2); continue; }
+        if (g_pid <= 0) { idle_s(2); continue; }
+        g_phase = "cargando el juego";
         L("GTA VI encontrado: pid %d", (int)g_pid);
         uint32_t h = 0;
         g_base = 0;
@@ -804,27 +1049,31 @@ int main(void) {
             if (v == 1 && rd64(g_base + RVA_MIXER, &mixer) && mixer && rd64(g_base + RVA_RADIO_MGR, &mgr) && mgr &&
                 rd64(g_base + RVA_WP_VTABLE, &slot) && slot)
                 ready = 1;
-            else sleep_s(1);
+            else idle_s(1);
         }
         if (refused) {
             notify("Radio surround: esta version de GTA VI no es la 01.002.001, no hago nada");
-            while (find_game() == g_pid) sleep_s(5);
+            g_phase = "version de GTA VI no soportada";
+            while (find_game() == g_pid) idle_s(5);
             continue;
         }
-        if (!ready) { sleep_s(2); continue; }
+        if (!ready) { idle_s(2); continue; }
 
+        g_phase = "instalando";
         int r = 0;
         for (int tries = 0; tries < 30 && r == 0 && find_game() == g_pid; tries++) {
             r = install();
-            if (r == 0) sleep_s(10);
+            if (r == 0) idle_s(10);
         }
         if (r == 1) {
             notify("Radio surround instalado en el juego");
+            g_phase = "instalado";
             watch();
             L("el juego se cerro");
         } else {
             L("no se instalo (%d): espero a que se cierre el juego", r);
-            while (find_game() == g_pid) sleep_s(5);
+            g_phase = r < 0 ? "reinicia el juego (hay otra version del mod adentro)" : "no se pudo instalar (ver log)";
+            while (find_game() == g_pid) idle_s(5);
         }
         g_block = 0;
         g_pid = -1;

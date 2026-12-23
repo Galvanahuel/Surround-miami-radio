@@ -146,29 +146,55 @@ static float lfe_lp(float x) {
 
 static float clampf(float v) { return v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v; }
 
-/* Arma un bloque de 256 frames x 8 canales en outb. Exportada para la prueba en la PC. */
+/* Arma un bloque de 256 frames x 8 canales en outb. Exportada para la prueba en la PC.
+ *
+ * Latencia: el anillo se mantiene en `latency` frames con una lectura a ritmo
+ * variable (interpolacion lineal, como mucho 2% mas rapida o mas lenta). Sin esto
+ * el llenado deriva entre el reloj del mixer del juego y el del puerto, y el
+ * atraso de los traseros crecia hasta sonar como eco. El error se promedia en
+ * ~0,5 s para que el diente de sierra de los ticks no module el tono. */
+#define RS_STEP_MAX   0.02f
+#define RS_STEP_GAIN  (0.02f / 512.0f)   /* 512 frames de exceso = 2% */
+#define RS_NEED       (RS_GRAIN + RS_GRAIN / 32u + 2u)   /* lo que consume un bloque al 2% + interpolacion */
+
 void rs_render(void) {
     volatile float *o = (volatile float *)outb;
-    const rs_u32 lat = st.latency < RS_GRAIN ? RS_GRAIN : st.latency > RS_RING / 2 ? RS_RING / 2 : st.latency;
+    const rs_u32 lat = st.latency < RS_NEED ? RS_NEED : st.latency > RS_RING / 2 ? RS_RING / 2 : st.latency;
     const rs_u32 w = LOAD(&st.wpos);
     rs_u32 rp = st.rpos;
     rs_u32 fill = w - rp;
+    float frac = st.rfrac;
 
     if (fill > RS_RING) {                         /* nos pasaron por encima: saltar */
-        rp = w - lat, fill = lat, st.over++;
+        rp = w - lat, fill = lat, frac = 0.0f, st.over++;
     }
     if (!st.playing) {
-        if (fill >= lat) st.playing = 1, st.primes++;
-    } else if (fill > lat + 4096u) {              /* muy atrasados: alcanzar */
-        rp = w - lat, fill = lat, st.over++;
+        if (fill >= lat) st.playing = 1, st.primes++, st.err_avg = 0.0f;   /* integ se conserva: es la deriva */
+    } else if (fill > lat + 4096u) {              /* muy atrasados (pausa larga, etc.): alcanzar */
+        rp = w - lat, fill = lat, frac = 0.0f, st.over++;
     }
-    int have = st.playing && fill >= RS_GRAIN;
+    const int have = st.playing && fill >= RS_NEED;
     if (st.playing && !have) st.playing = 0, st.under++;
 
-    rs_u32 d1 = st.delay, d2 = st.delay + 480u;   /* los de atras, 10 ms mas (como la app) */
+    float step = 1.0f;
+    if (have) {
+        st.err_avg += ((float)fill - (float)lat - st.err_avg) * 0.03f;
+        /* PI: la parte integral absorbe la diferencia de relojes, asi el anillo
+         * vuelve exactamente al objetivo en vez de quedar corrido. */
+        float in = st.integ + st.err_avg * RS_STEP_GAIN * 0.002f;
+        if (in > RS_STEP_MAX) in = RS_STEP_MAX;
+        if (in < -RS_STEP_MAX) in = -RS_STEP_MAX;
+        st.integ = in;
+        step = 1.0f + st.err_avg * RS_STEP_GAIN + in;
+        if (step > 1.0f + RS_STEP_MAX) step = 1.0f + RS_STEP_MAX;
+        if (step < 1.0f - RS_STEP_MAX) step = 1.0f - RS_STEP_MAX;
+    }
+    st.step = step;
+
+    rs_u32 d1 = st.delay;
     if (d1 > RS_DLY - 1) d1 = RS_DLY - 1;
-    if (d2 > RS_DLY - 1) d2 = RS_DLY - 1;
     const int replace = st.mode == RS_MODE_REEMPLAZAR;
+    const int todos = st.mix == RS_MIX_TODOS;
     const float m = st.master;
     float g[RS_NCH];
     rs_u32 map[RS_NCH];
@@ -186,9 +212,12 @@ void rs_render(void) {
     for (rs_u32 i = 0; i < RS_GRAIN; ++i) {
         float L, R;
         if (have) {
-            const rs_u32 k = ((rp + i) & (RS_RING - 1)) * 2;
-            L = ((volatile float *)ring)[k];
-            R = ((volatile float *)ring)[k + 1];
+            const rs_u32 k0 = (rp & (RS_RING - 1)) * 2, k1 = ((rp + 1) & (RS_RING - 1)) * 2;
+            const volatile float *rg = (const volatile float *)ring;
+            L = rg[k0] + (rg[k1] - rg[k0]) * frac;
+            R = rg[k0 + 1] + (rg[k1 + 1] - rg[k0 + 1]) * frac;
+            frac += step;
+            while (frac >= 1.0f) frac -= 1.0f, rp++;
             L0 = L, R0 = R;
             fade += 1.0f / 256.0f;                /* entra en un bloque (5 ms): sin clic */
             if (fade > 1.0f) fade = 1.0f;
@@ -199,22 +228,24 @@ void rs_render(void) {
         }
         L *= fade, R *= fade;
         const float mid = (L + R) * 0.5f, side = (L - R) * 0.5f;
-        ((volatile float *)dmid)[dw] = mid;
-        ((volatile float *)dside)[dw] = side;
-        const rs_u32 r1 = (dw - d1) & (RS_DLY - 1), r2 = (dw - d2) & (RS_DLY - 1);
+        ((volatile float *)dmid)[dw] = todos ? L : mid;     /* en "todos" la linea guarda L y R */
+        ((volatile float *)dside)[dw] = todos ? R : side;
+        const rs_u32 r1 = (dw - d1) & (RS_DLY - 1);
         dw = (dw + 1) & (RS_DLY - 1);
-        const float m1 = ((volatile float *)dmid)[r1], s1 = ((volatile float *)dside)[r1];
-        const float m2 = ((volatile float *)dmid)[r2], s2 = ((volatile float *)dside)[r2];
+        const float a1 = ((volatile float *)dmid)[r1], b1 = ((volatile float *)dside)[r1];
 
         float ch[RS_NCH];
         ch[RS_FL] = replace ? L : 0.0f;
         ch[RS_FR] = replace ? R : 0.0f;
         ch[RS_C] = mid;
         ch[RS_LFE] = lfe_lp(mid);
-        ch[RS_SL] = 0.6f * m1 + 0.8f * s1;
-        ch[RS_SR] = 0.6f * m1 - 0.8f * s1;
-        ch[RS_BL] = 0.6f * m2 + 0.8f * s2;
-        ch[RS_BR] = 0.6f * m2 - 0.8f * s2;
+        if (todos) {                              /* "todos los parlantes": L y R tal cual */
+            ch[RS_SL] = ch[RS_BL] = a1;
+            ch[RS_SR] = ch[RS_BR] = b1;
+        } else {                                  /* envolvente: mid +- side, el side abre la imagen */
+            ch[RS_SL] = ch[RS_BL] = 0.6f * a1 + 0.8f * b1;
+            ch[RS_SR] = ch[RS_BR] = 0.6f * a1 - 0.8f * b1;
+        }
 
         float phys[RS_NCH];
         for (rs_u32 k = 0; k < RS_NCH; ++k) phys[k] = 0.0f;
@@ -242,8 +273,8 @@ void rs_render(void) {
         }
     }
 
-    if (have) STORE(&st.rpos, rp + RS_GRAIN);
-    else st.rpos = rp;
+    STORE(&st.rpos, rp);
+    st.rfrac = frac;
     st.last[0] = L0, st.last[1] = R0;
     st.fade = fade;
     st.dly_w = dw;

@@ -36,6 +36,10 @@ enum { RS_FL, RS_FR, RS_C, RS_LFE, RS_SL, RS_SR, RS_BL, RS_BR };
 #define RS_MODE_SUMAR      0u   /* el juego saca los frontales; nosotros centro y traseros */
 #define RS_MODE_REEMPLAZAR 1u   /* silenciamos la radio del juego y sacamos los 6 canales */
 
+/* Mezclas (como en la app Surround Test) */
+#define RS_MIX_ENVOLVENTE  0u   /* matriz: mid +- side en los traseros */
+#define RS_MIX_TODOS       1u   /* L y R tal cual en los laterales y traseros */
+
 /* thr_flag */
 #define RS_THR_NONE     0u
 #define RS_THR_CREATING 1u
@@ -69,6 +73,7 @@ struct rs_state {
     /* ---- configuracion (el payload la puede cambiar en vivo) ---- */
     rs_u32 enabled;        /* 0 = el hook solo encadena */
     rs_u32 mode;           /* RS_MODE_* */
+    rs_u32 mix;            /* RS_MIX_* */
     rs_u32 chime_ms;       /* tono de prueba por los traseros al abrir el puerto (0 = no) */
     rs_u32 delay;          /* retardo de los traseros, frames */
     rs_u32 latency;        /* frames que se juntan en el anillo antes de sonar */
@@ -100,6 +105,10 @@ struct rs_state {
     rs_u32 blocks, out_err, under, over, primes;
     rs_s32 last_out_rc;
     rs_u32 dly_w;
+    float  rfrac;          /* parte fraccionaria de la lectura del anillo */
+    float  err_avg;        /* llenado del anillo menos el objetivo, promediado (frames) */
+    float  step;           /* velocidad de lectura actual (1 = normal) */
+    float  integ;          /* parte integral del control de velocidad */
     float  fade;           /* 0..1 */
     float  last[RS_NCH];   /* ultimo frame enviado (para el fundido al cortarse) */
     float  peak[RS_NCH];   /* pico del ultimo segundo por indice fisico */
@@ -109,7 +118,7 @@ struct rs_state {
     rs_u32 chime_left;
 };
 
-#define RS_VERSION 1u
+#define RS_VERSION 2u
 #define RS_TAG "RSURBLK1"
 
 #endif

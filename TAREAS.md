@@ -66,5 +66,11 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Manejar con la radio puesta y mandar estado.txt y surround.log de /data/radio-surround
 - [ ] Ajustar retardo_ms y ganancias de config.txt a oido (se relee solo con el juego abierto)
 - [ ] Mod: seguir el volumen de musica del juego en los traseros (hoy en sumar no lo sigue)
+- [ ] Mod v2: reiniciar la consola, cargar el elf nuevo y abrir http://IP-PS5:8080 en el celular
+- [ ] Mod v2: confirmar que los traseros ya no suenan con eco (latencia 13 ms, retardo 0)
+- [ ] Mod v2: probar mezcla todos/envolvente y modo sumar/reemplazar desde el menu web
+- [ ] App: escaner de musica (payload propio via elfldr) para la carpeta y el USB
+- [ ] App: carpetas extra a escanear (carpetas.txt y opcion en la app)
+- [ ] App: mandar system.txt y log.txt de la 0.4 para ver por que no detecta la musica
 
 ## Completadas
