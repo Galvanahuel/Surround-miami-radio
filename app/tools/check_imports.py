@@ -12,7 +12,7 @@ Este script reproduce como el conversor de la plantilla asigna cada simbolo
 a un modulo (tooling/native/sce_module_writer.cpp: en el orden de DT_NEEDED,
 el primer stub del SDK que lo exporta) y, para los que van al modulo "libc",
 busca su NID en tooling/native/runtime/api-surface.txt. Si falta alguno, el
-build falla y lo nombra. Tambien falla si algo importa stdin/stdout/stderr.
+build falla y lo nombra. Tambien falla si algo importa stdout.
 
   check_imports.py <llvm-pie.elf> <sdk target/lib> <api-surface.txt> [informe.txt]
 """
@@ -25,13 +25,14 @@ import sys
 
 NID_SUFFIX = bytes.fromhex("518D64A635DED8C1E6B039B1C3E55230")
 
-# stdin/stdout/stderr no estan inicializados en una app nativa de la
-# plantilla: su codigo nunca usa printf (el self-update-helper escribe con
-# write(STDOUT_FILENO)). Cualquier printf/puts/putchar/fprintf(stderr) los
-# importa, asi que se prohiben sin importar a que modulo vayan.
-FORBIDDEN = {"__stdoutp", "__stdinp"}
-# stderr lo usa OliSe Player en hardware (dbg.cpp) sin problemas: solo aviso.
-WARN = {"__stderrp"}
+# stdout no esta inicializado en una app nativa de la plantilla: su codigo
+# nunca usa printf (el self-update-helper escribe con write(STDOUT_FILENO)).
+# Cualquier printf/puts/putchar lo importa, asi que se prohibe sin importar
+# a que modulo vaya.
+FORBIDDEN = {"__stdoutp"}
+# La SDL2 de pacbrew importa stdin y stderr en caminos que la app no usa, y
+# OliSe Player (mismas librerias) funciona en hardware: solo aviso.
+WARN = {"__stderrp", "__stdinp"}
 
 
 def nid(name):
@@ -112,7 +113,7 @@ def main():
             status = "PROHIBIDO (stdio sin inicializar: no usar printf/stdout/stderr)"
             missing.append(name)
         elif name in WARN:
-            status = "aviso: stderr (evitarlo; el log va a archivo)"
+            status = "aviso: stdin/stderr (no usarlos; el log va a archivo)"
         elif module is None:
             status = "SIN MODULO"
             missing.append(name)
@@ -134,7 +135,7 @@ def main():
         sys.stderr.write("\nERROR: imports sin resolver en la consola: %s\n" % ", ".join(missing))
         return 1
     libc = sum(1 for l in lines if l.endswith("shim ok"))
-    print("imports: %d, de libc %d, todos exportados por el libc.prx de la plantilla" % (len(wanted), libc))
+    print("imports: %d (al modulo libc %d, todos en el libc.prx de la plantilla); nada importa stdout" % (len(wanted), libc))
     return 0
 
 

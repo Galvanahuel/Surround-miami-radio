@@ -406,8 +406,9 @@ código y la documentación de proyectos que funcionan en consola:
   `libc_stub_weak` en el orden de DT_NEEDED); el conversor asigna cada símbolo al primer
   módulo de DT_NEEDED que lo exporta (`sce_module_writer.cpp`).
 - Arreglo (0.3): `lg()` solo escribe al archivo. `tools/check_imports.py` corre en cada
-  build y falla si algo importa `__stdoutp`/`__stdinp` o un símbolo de `libc` que el shim
-  no exporta.
+  build y falla si algo importa `__stdoutp` o un símbolo de `libc` que el shim
+  no exporta. La SDL2 de pacbrew importa `__stdinp` y `__stderrp` (caminos sin usar; OliSe
+  enlaza las mismas librerías): quedan como aviso.
 - ShadowMount+ instala bien desde la raíz del pendrive. La mudanza a `/data/homebrew` con
   el explorador pasó por la API de ShadowMount+ ("async game source move"): falló una vez
   con *File exists* y, al completarse, la copia en `/data/homebrew` no se volvió a registrar.

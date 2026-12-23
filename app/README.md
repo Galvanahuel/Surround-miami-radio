@@ -133,7 +133,7 @@ del log iba también a stdout y ahí se caía: `crash.txt` y el `debug.log` de S
 dan `SIGSEGV` con `RIP 0x4005e7`, y reproduciendo el enlace de la plantilla esa dirección
 cae dentro de `lg()`. stdout no está inicializado en una app nativa de esta plantilla (su
 propio código nunca usa `printf`). Desde la 0.3, `tools/check_imports.py` corre en cada
-build: hace fallar la compilación si algo importa `stdout`/`stdin`, y si algún import de
+build: hace fallar la compilación si algo importa `stdout`, y si algún import de
 `libc` no existe en el `libc.prx` de la plantilla. La lista de imports queda en
 `dist/imports.txt`.
 
