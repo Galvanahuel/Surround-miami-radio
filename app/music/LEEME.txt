@@ -1,12 +1,15 @@
 Música para Surround Test
 =========================
 
-Poné acá archivos WAV, MP3 o FLAC y tocá Cuadrado en la página Música.
+Poné acá archivos WAV, MP3 o FLAC (también en subcarpetas). La app los
+encuentra sola, igual que los del USB: la página Carpetas dice dónde busca
+y ahí se agregan otras carpetas con X.
 Un FLAC o WAV de 6 u 8 canales se reproduce con sus canales originales.
 
-Si la app no los encuentra, es porque la consola no la deja listar esta
-carpeta. En ese caso escribí los nombres de los archivos en index.txt
-(en esta misma carpeta), uno por línea, por ejemplo:
+Si la página Carpetas dice que el escáner no respondió, cargá music-scan.elf
+(viene en esta app y suelto en la descarga) con PLDMGR. Como último
+respaldo para esta carpeta, escribí los nombres de los archivos en
+index.txt, uno por línea, por ejemplo:
 
     prueba 5.1.flac
     cancion.mp3

@@ -72,5 +72,8 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] App: escaner de musica (payload propio via elfldr) para la carpeta y el USB
 - [ ] App: carpetas extra a escanear (carpetas.txt y opcion en la app)
 - [ ] App: mandar system.txt y log.txt de la 0.4 para ver por que no detecta la musica
+- [ ] App 0.5: confirmar que el escaner encuentra la musica sola (carpeta de datos y USB)
+- [ ] App 0.5: probar agregar y quitar carpetas del USB en la pagina Carpetas
+- [ ] App 0.5: si el escaner no responde, cargar music-scan.elf con PLDMGR y mandar status.txt
 
 ## Completadas

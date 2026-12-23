@@ -118,7 +118,7 @@ void au_get_status(au_status_t *s);
 void au_request_reopen(void);         /* cierra y reabre con la config actual */
 
 /* Lista de reproduccion: la interfaz la arma y el hilo la consume. */
-#define AU_MAX_TRACKS 512
+#define AU_MAX_TRACKS 2000
 #define AU_PATH_MAX   512
 void au_set_tracks(char (*paths)[AU_PATH_MAX], int n);
 void au_play(int index);

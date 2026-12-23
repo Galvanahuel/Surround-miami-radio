@@ -55,7 +55,9 @@ jobs:
           name: SurroundTest-PPSA99515
           # El zip, como hace la plantilla (tooling.yml): guarda cada archivo con
           # permisos 0777, que el artefacto de GitHub no conserva en archivos sueltos.
-          path: app/dist/PPSA99515.zip
+          path: |
+            app/dist/PPSA99515.zip
+            app/dist/music-scan.elf
           if-no-files-found: error
           retention-days: 30
 

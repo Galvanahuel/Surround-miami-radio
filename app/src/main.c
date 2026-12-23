@@ -33,11 +33,12 @@
 #include "diag.h"
 #include "video.h"
 #include "elevation/elevate_c.h"
+#include "walk.h"
 
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.4"
+#define APP_VERSION "0.5"
 /* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
 #define TITLE_ID    "PPSA99515"
 
@@ -383,10 +384,19 @@ static int cfg_save(void) {
 
 static char (*g_tracks)[AU_PATH_MAX];
 static int  g_ntracks;
+static void toast(const char *msg);
 
 static int cmp_path(const void *a, const void *b) {
     return strcasecmp((const char *)a, (const char *)b);
 }
+
+static void add_track(const char *path) {
+    if (g_ntracks >= AU_MAX_TRACKS) return;
+    snprintf(g_tracks[g_ntracks], AU_PATH_MAX, "%s", path);
+    g_ntracks++;
+}
+
+static void on_walk_track(void *ctx, const char *path) { (void)ctx; add_track(path); }
 
 static int scan_dir(const char *dir) {
     DIR *d = opendir(dir);
@@ -433,38 +443,280 @@ static void read_index(const char *dir) {
     sb_printf(&g_trk, "  %-40s index.txt: %d archivos, %d no abren\n", dir, g_ntracks - before, missing);
 }
 
-static void scan_tracks(void) {
+/* ------------------------------------------------- carpetas a escanear */
+
+/* carpetas.txt: las carpetas donde se busca musica, con todas sus
+ * subcarpetas. Se eligen en la pagina Carpetas o editando el archivo. */
+#define MAX_ROOTS 64
+#define MAX_AVAIL 96
+static char g_roots[MAX_ROOTS][AU_PATH_MAX];
+static int  g_root_count[MAX_ROOTS];        /* pistas de la ultima busqueda; -1 = no existe; -2 = sin dato */
+static int  g_nroots;
+static char g_avail[MAX_AVAIL][AU_PATH_MAX]; /* disponibles.txt: USB y discos conectados */
+static int  g_navail;
+static char g_roots_path[96];
+
+static int find_root(const char *p) {
+    for (int i = 0; i < g_nroots; i++) if (!strcmp(g_roots[i], p)) return i;
+    return -1;
+}
+
+static void add_root(const char *p) {
+    if (g_nroots >= MAX_ROOTS || p[0] != '/' || find_root(p) >= 0) return;
+    snprintf(g_roots[g_nroots], AU_PATH_MAX, "%s", p);
+    g_root_count[g_nroots] = -2;
+    g_nroots++;
+}
+
+static void del_root(int i) {
+    for (int k = i; k < g_nroots - 1; k++) {
+        memcpy(g_roots[k], g_roots[k + 1], AU_PATH_MAX);
+        g_root_count[k] = g_root_count[k + 1];
+    }
+    g_nroots--;
+}
+
+/* Quita espacios y barras del final y espacios del principio. */
+static char *trim_path(char *line) {
+    size_t n = strlen(line);
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '/'))
+        line[--n] = 0;
+    while (*line == ' ' || *line == '\t') line++;
+    return line;
+}
+
+static int roots_save(void) {
+    FILE *f = fopen(g_roots_path, "w");
+    if (!f) { lg("no se pudo escribir %s: %d", g_roots_path, errno); return -1; }
+    fprintf(f, "# Surround Test: carpetas donde buscar musica (WAV, MP3, FLAC), con\n"
+               "# todas sus subcarpetas. Una por linea; las que empiezan con # no se usan.\n"
+               "# Se eligen en la pagina Carpetas de la app. /mnt/usb0 es todo el primer USB.\n");
+    for (int i = 0; i < g_nroots; i++) fprintf(f, "%s\n", g_roots[i]);
+    fclose(f);
+    return 0;
+}
+
+static void roots_load(void) {
+    snprintf(g_roots_path, sizeof g_roots_path, "%s/carpetas.txt", g_data_dir);
+    g_nroots = 0;
+    FILE *f = fopen(g_roots_path, "r");
+    if (!f) {
+        /* Por defecto: la carpeta de datos y los dos primeros USB enteros. */
+        char d[AU_PATH_MAX];
+        snprintf(d, sizeof d, "%s/music", g_data_dir);
+        add_root(d);
+        add_root("/mnt/usb0");
+        add_root("/mnt/usb1");
+        roots_save();
+        lg("carpetas.txt creado con las carpetas por defecto");
+        return;
+    }
+    char line[AU_PATH_MAX];
+    while (fgets(line, sizeof line, f)) {
+        char *p = trim_path(line);
+        if (*p && *p != '#') add_root(p);
+    }
+    fclose(f);
+    lg("carpetas a escanear: %d (%s)", g_nroots, g_roots_path);
+}
+
+static void on_avail(void *ctx, const char *path) {
+    (void)ctx;
+    if (g_navail < MAX_AVAIL) snprintf(g_avail[g_navail++], AU_PATH_MAX, "%s", path);
+}
+
+static void avail_load(void) {
+    char p[128], line[AU_PATH_MAX];
+    snprintf(p, sizeof p, "%s/disponibles.txt", g_data_dir);
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    g_navail = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = trim_path(line);
+        if (*s == '/') on_avail(NULL, s);
+    }
+    fclose(f);
+}
+
+/* ------------------------------------------------- el escaner (payload) */
+
+/* La app no puede listar carpetas, pero un payload si. Como ProsperoStore
+ * (src/system/worker_launch.cpp) con store-worker.elf: la app abre su
+ * music-scan.elf y se lo manda al cargador de payloads de 127.0.0.1:9021.
+ * El escaner deja biblioteca.txt en la carpeta de datos y la app lo lee. */
+struct net_sockaddr_in {
+    uint8_t  length, family;
+    uint16_t port;
+    uint32_t address;
+    uint16_t virtual_port;
+    uint8_t  zero[6];
+};
+int sceNetSocket(const char *name, int domain, int type, int protocol);
+int sceNetConnect(int s, const void *addr, uint32_t len);
+int sceNetSend(int s, const void *data, size_t len, int flags);
+int sceNetSetsockopt(int s, int level, int opt, const void *val, uint32_t len);
+int sceNetSocketClose(int s);
+
+#define SCAN_ELF     "music-scan.elf"
+#define SCAN_WAIT_MS 40000
+
+static int    g_scan_wait;          /* 1 = esperando la respuesta del escaner */
+static long   g_scan_id;            /* numero del ultimo pedido */
+static Uint32 g_scan_deadline;
+static char   g_scan_msg[160];      /* lo que se muestra en la pagina Carpetas */
+static long   g_lib_id = -1;        /* pedido de la biblioteca cargada */
+static time_t g_lib_mtime;
+static long   g_lib_size = -1;
+static int    g_lib_tracks, g_lib_dirs, g_lib_cut;
+
+static int send_scanner(char *err, size_t errn) {
+    char path[160];
+    snprintf(path, sizeof path, "%s/" SCAN_ELF, g_app_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(err, errn, "falta %s (errno %d)", path, errno); return -1; }
+    int s = sceNetSocket("surround_scan", 2, 1, 6);
+    if (s < 0) { fclose(f); snprintf(err, errn, "sceNetSocket %#x", (unsigned)s); return -1; }
+    const int io_us = 5000000, connect_us = 3000000;
+    sceNetSetsockopt(s, 0xffff, 0x1105, &io_us, sizeof io_us);
+    sceNetSetsockopt(s, 0xffff, 0x1106, &io_us, sizeof io_us);
+    sceNetSetsockopt(s, 0xffff, 0x1109, &connect_us, sizeof connect_us);
+    const uint16_t port = 9021;
+    struct net_sockaddr_in a = { sizeof a, 2, (uint16_t)((port << 8) | (port >> 8)), 0x0100007f, 0, {0} };
+    int rc = sceNetConnect(s, &a, sizeof a);
+    if (rc < 0) {
+        fclose(f);
+        sceNetSocketClose(s);
+        snprintf(err, errn, "el cargador de payloads (9021) no contesto: %#x", (unsigned)rc);
+        return -1;
+    }
+    static unsigned char buf[16384];
+    size_t total = 0, n;
+    int ok = 1;
+    while (ok && (n = fread(buf, 1, sizeof buf, f)) > 0) {
+        size_t off = 0;
+        while (off < n) {
+            int w = sceNetSend(s, buf + off, n - off, 0);
+            if (w <= 0) { ok = 0; snprintf(err, errn, "se corto al mandar (%#x)", (unsigned)w); break; }
+            off += (size_t)w;
+        }
+        total += off;
+    }
+    fclose(f);
+    sceNetSocketClose(s);
+    if (ok) snprintf(err, errn, "%zu bytes", total);
+    return ok ? 0 : -1;
+}
+
+static void launch_scanner(void) {
+    char p[128], err[160];
+    if (!g_scan_id) g_scan_id = (long)time(NULL);
+    g_scan_id++;
+    snprintf(p, sizeof p, "%s/escaneo-pedido.txt", g_data_dir);
+    FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%ld\n", g_scan_id); fclose(f); }
+    int rc = send_scanner(err, sizeof err);
+    lg("escaner: pedido %ld -> %s (%s)", g_scan_id, rc == 0 ? "enviado" : "NO enviado", err);
+    sb_printf(&g_sys, "  escaner %s, pedido %ld: %s (%s)\n", SCAN_ELF, g_scan_id,
+              rc == 0 ? "enviado" : "NO enviado", err);
+    if (rc == 0) {
+        g_scan_wait = 1;
+        g_scan_deadline = SDL_GetTicks() + SCAN_WAIT_MS;
+        snprintf(g_scan_msg, sizeof g_scan_msg, "Buscando música en las carpetas elegidas...");
+    } else {
+        g_scan_wait = 0;
+        snprintf(g_scan_msg, sizeof g_scan_msg, "No se pudo lanzar el escáner: %.90s", err);
+    }
+}
+
+/* Lee biblioteca.txt (lo deja el escaner). Devuelve el pedido, o -1. */
+static long load_library(void) {
+    char p[128], line[AU_PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/biblioteca.txt", g_data_dir);
+    FILE *f = fopen(p, "r");
+    if (!f) { sb_printf(&g_trk, "  %-40s todavia no existe (errno %d)\n", p, errno); return -1; }
+    long id = -1;
+    int before = g_ntracks;
+    g_lib_dirs = g_lib_cut = 0;
+    for (int i = 0; i < g_nroots; i++) g_root_count[i] = -2;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '/') { add_track(line); continue; }
+        if (!strncmp(line, "#pedido ", 8)) id = strtol(line + 8, NULL, 10);
+        else if (!strncmp(line, "#carpeta ", 9)) {
+            char *sp = strchr(line + 9, ' ');
+            if (sp) {
+                int i = find_root(sp + 1);
+                if (i >= 0) g_root_count[i] = atoi(line + 9);
+            }
+        } else if (!strncmp(line, "#fin ", 5)) {
+            int t = 0, d = 0, u = 0, c = 0;
+            sscanf(line + 5, "%d %d %d %d", &t, &d, &u, &c);
+            g_lib_dirs = d;
+            g_lib_cut = c;
+        }
+    }
+    fclose(f);
+    g_lib_tracks = g_ntracks - before;
+    sb_printf(&g_trk, "  %-40s escaner (pedido %ld): %d pistas en %d carpetas%s\n", p, id,
+              g_lib_tracks, g_lib_dirs, g_lib_cut ? ", cortado por tiempo" : "");
+    return id;
+}
+
+/* Solo el numero de pedido de biblioteca.txt (segunda linea). */
+static long peek_library_id(void) {
+    char p[128], line[64];
+    snprintf(p, sizeof p, "%s/biblioteca.txt", g_data_dir);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    long id = -1;
+    for (int i = 0; i < 2 && fgets(line, sizeof line, f); i++)
+        if (!strncmp(line, "#pedido ", 8)) id = strtol(line + 8, NULL, 10);
+    fclose(f);
+    return id;
+}
+
+static int lib_stat(time_t *mt, long *sz) {
+    char p[128];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/biblioteca.txt", g_data_dir);
+    if (stat(p, &st) != 0) return -1;
+    *mt = st.st_mtime;
+    *sz = (long)st.st_size;
+    return 0;
+}
+
+/* Arma la lista: la carpeta music/ de la app, y las carpetas de
+ * carpetas.txt (recorridas aca si se puede listar, o por el escaner). */
+static void rebuild_tracks(void) {
     char dir[AU_PATH_MAX];
     g_ntracks = 0;
     g_trk.n = 0;
     g_trk.b[0] = 0;
-    diag_step("buscando musica");
-    lg("buscando musica...");
-    sb_printf(&g_trk, "Surround Test %s - busqueda de musica a los %.1f s\n", APP_VERSION, diag_uptime());
-    sb_printf(&g_trk, "se pueden listar carpetas: %s\n\n[carpetas]\n", g_can_list ? "si" : "no (ShadowMount+ da EPERM)");
+    sb_printf(&g_trk, "Surround Test %s - lista de musica a los %.1f s\n", APP_VERSION, diag_uptime());
+    sb_printf(&g_trk, "se pueden listar carpetas: %s\n\n[carpetas]\n", g_can_list ? "si" : "no (se usa el escaner)");
 
     /* 1. la carpeta music/ de la app */
     snprintf(dir, sizeof dir, "%s/music", g_app_dir);
     if (scan_dir(dir) <= 0) read_index(dir);
 
-    /* 2. la carpeta de datos */
-    snprintf(dir, sizeof dir, "%s/music", g_data_dir);
-    if (scan_dir(dir) <= 0) read_index(dir);
-
-    /* 3. USB y disco extendido (solo si se pueden listar). Solo carpetas en
-     * minusculas: el USB suele ser exFAT/FAT, que no distingue mayusculas,
-     * y "Music" y "music" darian cada archivo dos veces. */
-    static const char *subs[] = { "surround", "music", "musica" };
-    static const char *roots[] = { "/mnt/usb%d", "/mnt/ext%d" };
-    for (int i = 0; i < 8; i++) {
-        for (int r = 0; r < 2; r++) {
-            char root[64];
-            snprintf(root, sizeof root, roots[r], i);
-            for (size_t s = 0; s < sizeof subs / sizeof subs[0]; s++) {
-                snprintf(dir, sizeof dir, "%s/%s", root, subs[s]);
-                scan_dir(dir);
-            }
+    /* 2. las carpetas elegidas */
+    if (g_can_list) {
+        walk_t w = { on_walk_track, NULL, 0, 0, 0, 0, time(NULL) };
+        for (int i = 0; i < g_nroots; i++) {
+            int before = g_ntracks;
+            int r = walk_root(&w, g_roots[i]);
+            g_root_count[i] = r < 0 ? -1 : g_ntracks - before;
+            sb_printf(&g_trk, "  %-40s %d pistas (con subcarpetas)\n", g_roots[i], g_root_count[i]);
         }
+        g_lib_tracks = w.tracks;
+        g_lib_dirs = w.dirs;
+        g_lib_cut = w.cut;
+        g_navail = 0;
+        walk_available(on_avail, NULL);
+    } else {
+        g_lib_id = load_library();
+        lib_stat(&g_lib_mtime, &g_lib_size);
+        avail_load();
     }
 
     qsort(g_tracks, (size_t)g_ntracks, AU_PATH_MAX, cmp_path);
@@ -476,16 +728,61 @@ static void scan_tracks(void) {
     }
     g_ntracks = w;
     au_set_tracks(g_tracks, g_ntracks);
-    lg("pistas encontradas: %d", g_ntracks);
+    lg("pistas: %d", g_ntracks);
     sb_printf(&g_trk, "\n[pistas: %d]\n", g_ntracks);
     for (int i = 0; i < g_ntracks; i++) sb_printf(&g_trk, "  %3d  %s\n", i, g_tracks[i]);
     diag_write("tracks.txt", g_trk.b);
 }
 
+/* Buscar de nuevo: la lista conocida al instante y, si la app no puede
+ * listar, el escaner en segundo plano (poll_scanner recoge el resultado). */
+static void scan_tracks(void) {
+    diag_step("buscando musica");
+    rebuild_tracks();
+    if (g_can_list) {
+        snprintf(g_scan_msg, sizeof g_scan_msg, "%d pistas en %d carpetas%s", g_lib_tracks, g_lib_dirs,
+                 g_lib_cut ? " (búsqueda cortada por tiempo)" : "");
+    } else {
+        launch_scanner();
+    }
+}
+
+/* En el bucle principal: si biblioteca.txt cambio (el escaner termino, o se
+ * cargo music-scan.elf a mano con PLDMGR), rehacer la lista. */
+static void poll_scanner(void) {
+    static Uint32 last;
+    Uint32 now = SDL_GetTicks();
+    if (g_can_list || now - last < 500) return;
+    last = now;
+    time_t mt;
+    long sz;
+    int changed = lib_stat(&mt, &sz) == 0 && (mt != g_lib_mtime || sz != g_lib_size);
+    if (!changed && g_scan_wait && g_lib_id != g_scan_id) changed = peek_library_id() == g_scan_id;
+    if (changed) {
+        rebuild_tracks();
+        char msg[160];
+        snprintf(msg, sizeof msg, "%d pistas en %d carpetas%s", g_lib_tracks, g_lib_dirs,
+                 g_lib_cut ? " (búsqueda cortada por tiempo)" : "");
+        snprintf(g_scan_msg, sizeof g_scan_msg, "Última búsqueda: %s", msg);
+        if (g_scan_wait && g_lib_id == g_scan_id) g_scan_wait = 0;
+        char t[160];
+        snprintf(t, sizeof t, "Música: %s", msg);
+        toast(t);
+        return;
+    }
+    if (g_scan_wait && (Sint32)(now - g_scan_deadline) > 0) {
+        g_scan_wait = 0;
+        lg("escaner: sin respuesta en %d s (pedido %ld)", SCAN_WAIT_MS / 1000, g_scan_id);
+        snprintf(g_scan_msg, sizeof g_scan_msg,
+                 "El escáner no respondió. Probá cargar music-scan.elf con PLDMGR (la lista se actualiza sola).");
+        toast("El escáner de música no respondió");
+    }
+}
+
 /* ------------------------------------------------------------ paginas */
 
-enum { PG_SPK, PG_MUSIC, PG_MIX, PG_PORT, PG_COUNT };
-static const char *k_pg_name[PG_COUNT] = { "Parlantes", "Música", "Mezcla", "Puerto" };
+enum { PG_SPK, PG_MUSIC, PG_DIRS, PG_MIX, PG_PORT, PG_COUNT };
+static const char *k_pg_name[PG_COUNT] = { "Parlantes", "Música", "Carpetas", "Mezcla", "Puerto" };
 
 static int  g_page;
 static int  g_fmt_view = AU_FMT_S16_8CH;   /* formato del puerto abierto (o el configurado) */
@@ -505,10 +802,30 @@ enum { MX_MODE, MX_MASTER, MX_REAR, MX_GAIN0, MX_PAD = MX_GAIN0 + AU_NCH, MX_PAD
 /* filas de la pagina Puerto */
 enum { PT_FMT, PT_USER, PT_APPLY, PT_SAVE, PT_ROWS };
 
+/* Filas de la pagina Carpetas: primero las elegidas (carpetas.txt), despues
+ * las unidades conectadas y sus carpetas que todavia no estan elegidas. */
+static int dir_rows(void) {
+    int n = g_nroots;
+    for (int i = 0; i < g_navail; i++) if (find_root(g_avail[i]) < 0) n++;
+    return n;
+}
+
+static const char *dir_row(int r, int *active) {
+    if (r < g_nroots) { *active = 1; return g_roots[r]; }
+    r -= g_nroots;
+    for (int i = 0; i < g_navail; i++) {
+        if (find_root(g_avail[i]) >= 0) continue;
+        if (r-- == 0) { *active = 0; return g_avail[i]; }
+    }
+    *active = 0;
+    return NULL;
+}
+
 static int page_rows(int pg) {
     switch (pg) {
         case PG_SPK:   return AU_NCH + 1;      /* + el altavoz del mando */
         case PG_MUSIC: return g_ntracks;
+        case PG_DIRS:  return dir_rows();
         case PG_MIX:   return MX_ROWS;
         case PG_PORT:  return PT_ROWS;
     }
@@ -553,9 +870,34 @@ static void on_button(int b) {
             au_set_cfg(&C);
             au_play(*sel);
         } else if (b == B_CIRCLE) au_stop();
-        else if (b == B_SQUARE) { scan_tracks(); *sel = 0; g_scroll[PG_MUSIC] = 0; toast("Lista de música actualizada"); }
+        else if (b == B_SQUARE) {
+            scan_tracks();
+            *sel = 0;
+            g_scroll[PG_MUSIC] = 0;
+            toast(g_can_list ? "Lista de música actualizada" : "Buscando música...");
+        }
         else if (b == B_L2) au_next(-1);
         else if (b == B_R2) au_next(+1);
+    } else if (g_page == PG_DIRS) {
+        if (b == B_CROSS && rows) {
+            int active;
+            const char *p = dir_row(*sel, &active);
+            if (p) {
+                char path[AU_PATH_MAX], t[AU_PATH_MAX + 40];
+                snprintf(path, sizeof path, "%s", p);
+                if (active) del_root(*sel);
+                else add_root(path);
+                if (roots_save() != 0) toast("No se pudo guardar carpetas.txt");
+                else {
+                    snprintf(t, sizeof t, "%s %.60s", active ? "Quitada:" : "Agregada:", path);
+                    toast(t);
+                }
+                scan_tracks();
+            }
+        } else if (b == B_SQUARE) {
+            scan_tracks();
+            toast(g_can_list ? "Lista de música actualizada" : "Buscando música...");
+        }
     } else if (g_page == PG_MIX) {
         int d = b == B_RIGHT ? 1 : b == B_LEFT ? -1 : 0;
         int r = *sel;
@@ -759,13 +1101,11 @@ static void draw_page_music(const au_status_t *st) {
     if (!g_ntracks) {
         int y = LIST_Y + 40;
         text(56, y, BODY, C_TEXT, "No encontré archivos de música (WAV, MP3 o FLAC)."); y += LINE * 2;
-        text(56, y, SMALL, C_DIM, "Ponelos en la carpeta music/ de la app (en el pendrive) y tocá cuadrado:"); y += LINE;
-        textf(76, y, SMALL, C_TEXT, "%s/music/", TITLE_ID); y += LINE;
-        if (!g_can_list) {
-            text(56, y, SMALL, C_YELLOW, "La consola no dejó listar carpetas (etaHEN y lapy.elf no respondieron)."); y += LINE;
-            text(56, y, SMALL, C_DIM, "Mientras tanto: los nombres de los archivos, uno por línea, en music/index.txt."); y += LINE;
-        }
-        if (g_can_list) { textf(56, y, SMALL, C_DIM, "También sirven %s/music y el USB: /surround, /music o /musica", g_data_dir); y += LINE; }
+        if (g_scan_wait) { text(56, y, SMALL, C_YELLOW, "Buscando en las carpetas elegidas..."); y += LINE; }
+        else if (g_scan_msg[0]) { textf(56, y, SMALL, C_YELLOW, "%.100s", g_scan_msg); y += LINE; }
+        text(56, y, SMALL, C_DIM, "Se busca en la carpeta music/ de la app y en las carpetas de la página Carpetas,"); y += LINE;
+        textf(56, y, SMALL, C_DIM, "con sus subcarpetas. Por defecto: %s/music y los USB enteros.", g_data_dir); y += LINE;
+        text(56, y, SMALL, C_DIM, "En Carpetas podés agregar o quitar carpetas del USB con X."); y += LINE;
         y += LINE;
         text(56, y, SMALL, C_DIM, "Un FLAC o WAV de 6 u 8 canales se reproduce con sus canales originales.");
         return;
@@ -780,6 +1120,31 @@ static void draw_page_music(const au_status_t *st) {
         base = base ? base + 1 : g_tracks[i];
         rgb_t col = st->track == i ? C_GREEN : (sel ? C_ACCENT : C_TEXT);
         textf(56, y, BODY, col, "%s %.72s", st->track == i ? ">" : " ", base);
+    }
+}
+
+static void draw_page_dirs(void) {
+    if (g_scan_wait) text(40, LIST_Y - 6, SMALL, C_YELLOW, "Buscando música en las carpetas elegidas...");
+    else textf(40, LIST_Y - 6, SMALL, C_DIM, "%.110s", g_scan_msg[0] ? g_scan_msg : "Sin búsquedas todavía.");
+    int rows = dir_rows();
+    if (!rows) {
+        text(56, LIST_Y + 40, BODY, C_TEXT, "No hay carpetas elegidas ni USB detectados.");
+        return;
+    }
+    const int vis = LIST_ROWS - 1;
+    keep_visible(PG_DIRS, rows, vis);
+    int y = LIST_Y + 30;
+    for (int r = g_scroll[PG_DIRS]; r < rows && r < g_scroll[PG_DIRS] + vis; r++, y += LINE) {
+        int sel = g_sel[PG_DIRS] == r, active;
+        const char *p = dir_row(r, &active);
+        if (!p) break;
+        row_bg(r, y, sel);
+        textf(56, y, BODY, sel ? C_ACCENT : (active ? C_TEXT : C_DIM), "%s %.52s", active ? "[x]" : "[ ]", p);
+        if (active && r < g_nroots) {
+            int c = g_root_count[r];
+            if (c >= 0) textf(SCR_W - 400, y + 4, SMALL, c ? C_GREEN : C_DIM, "%d pistas", c);
+            else if (c == -1) text(SCR_W - 400, y + 4, SMALL, C_YELLOW, "no está (¿USB desconectado?)");
+        }
     }
 }
 
@@ -855,6 +1220,7 @@ static void draw_footer(void) {
     switch (g_page) {
         case PG_SPK:   h = "X: tono en el canal elegido   Cuadrado: recorrer todos   Círculo: parar"; break;
         case PG_MUSIC: h = "X: reproducir   Círculo: parar   Cuadrado: buscar de nuevo   L2/R2: pista anterior/siguiente"; break;
+        case PG_DIRS:  h = "X: agregar o quitar la carpeta (con sus subcarpetas)   Cuadrado: buscar de nuevo"; break;
         case PG_MIX:   h = "Izq/Der: cambiar valor   X: silenciar canal / restablecer mapa"; break;
         case PG_PORT:  h = "Izq/Der: cambiar   X: ejecutar"; break;
     }
@@ -877,6 +1243,7 @@ static void draw(void) {
     switch (g_page) {
         case PG_SPK:   draw_page_spk(&st); break;
         case PG_MUSIC: draw_page_music(&st); break;
+        case PG_DIRS:  draw_page_dirs(); break;
         case PG_MIX:   draw_page_mix(&st); break;
         case PG_PORT:  draw_page_port(&st); break;
     }
@@ -904,6 +1271,9 @@ static void write_status(void) {
     sb_printf(&sb, "  mandos %d, ultimo boton %d, pistas %d, listar carpetas %s\n",
               g_joysticks, g_last_button, g_ntracks, g_can_list ? "si" : "no");
     sb_printf(&sb, "  elevacion (lapy.elf): estado %d via %s\n", g_elev_status, g_elev_how);
+    sb_printf(&sb, "  escaner: pedido %ld, esperando %d, biblioteca del pedido %ld (%d pistas, %d carpetas%s)\n",
+              g_scan_id, g_scan_wait, g_lib_id, g_lib_tracks, g_lib_dirs, g_lib_cut ? ", cortada" : "");
+    sb_printf(&sb, "  %s\n", g_scan_msg);
     sb_printf(&sb, "\n[puerto]\n  sceAudioOutInit %#x, sceUserServiceGetForegroundUser %#x (usuario %#x)\n",
               (unsigned)st.init_rc, (unsigned)st.user_rc, (unsigned)st.fg_user);
     sb_printf(&sb, "  ultimo sceAudioOutOpen %#x, SetVolume %#x, aperturas %d\n",
@@ -1032,6 +1402,8 @@ int main(int argc, char *argv[]) {
 
     diag_step("config");
     cfg_load();
+    roots_load();
+    sb_printf(&g_sys, "\n[escaner de musica]\n  carpetas a escanear: %d (%s)\n", g_nroots, g_roots_path);
     scan_tracks();
 
     /* El puerto de audio se abre recien ahora, con la pantalla lista: el
@@ -1101,6 +1473,7 @@ int main(int argc, char *argv[]) {
             on_button(held);
             last_rep = now;
         }
+        poll_scanner();
         vid_begin();
         draw();
         if (vid_end() != 0) {

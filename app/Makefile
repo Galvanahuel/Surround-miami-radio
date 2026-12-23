@@ -15,6 +15,9 @@ test:
 	gcc -O2 -Wall -Wextra -Wno-unused-parameter $$(sdl2-config --cflags) \
 	    -o build/host_test tests/host_test.c src/audio.c src/decode.c -lm -lpthread
 	build/host_test build/wavs
+	gcc -O2 -Wall -Wextra -o build/walk_test tests/walk_test.c
+	rm -rf build/walk-tree
+	build/walk_test build/walk-tree
 
 clean:
 	rm -rf build dist

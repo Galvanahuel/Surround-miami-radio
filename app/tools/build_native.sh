@@ -38,7 +38,17 @@ echo "plantilla: $(git -C "$work" rev-parse HEAD)"
 #    y tienen que estar debajo de su raiz).
 rm -rf "$work/surround"
 mkdir -p "$work/surround"
-cp -r "$app/src" "$app/third_party" "$app/sce_sys" "$work/surround/"
+cp -r "$app/src" "$app/third_party" "$app/sce_sys" "$app/scanner" "$work/surround/"
+
+# 2b. El escaner de musica (music-scan.elf): un payload que la app le manda al
+#     cargador de payloads, porque desde el sandbox no se pueden listar
+#     carpetas. Se arma como store-worker.elf de ProsperoStore: con el SDK de
+#     payloads que trae la plantilla, y va en la raiz de la app.
+(cd "$work" && bash tools/setup-native-dependencies.sh >/dev/null)
+make -C "$work/surround/scanner" \
+    PS5_PAYLOAD_SDK="$work/.deps/native/ps5-payload-sdk" \
+    OUTPUT="$work/surround/music-scan.elf"
+python3 "$work/tools/validate-loader-elf.py" "$work/surround/music-scan.elf"
 
 # 3. Compilar, enlazar, firmar y armar la carpeta.
 make -C "$work" app \
@@ -50,6 +60,7 @@ make -C "$work" app \
     PACBREW_INCLUDE_PATHS=include \
     PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a" \
     APP_LAPY_HELPER=1 \
+    APP_ROOT_FILES=surround/music-scan.elf \
     USE_CCACHE="${USE_CCACHE:-0}"
 
 # 3b. Cada import tiene que existir en la consola, y nada puede usar
@@ -63,6 +74,9 @@ python3 "$app/tools/check_imports.py" "$work/build/llvm-pie.elf" \
 # 4. Copiar el resultado y agregar la carpeta music/ (como OliSe Player).
 cp -a "$work/dist/$title_id" "$app/dist/$title_id"
 out="$app/dist/$title_id"
+[[ -f $out/music-scan.elf ]] || { echo "falta music-scan.elf en la app" >&2; exit 2; }
+# Tambien suelto, para cargarlo a mano con PLDMGR si el cargador no contesta.
+cp "$out/music-scan.elf" "$app/dist/music-scan.elf"
 mkdir -p "$out/music"
 cp "$app/music/LEEME.txt" "$out/music/LEEME.txt"
 # index.txt: los archivos de música que vengan en app/music (respaldo para

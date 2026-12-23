@@ -60,31 +60,43 @@ Si no aparece en el menú, mirá `/data/shadowmount/debug.log`.
 
 ### Música
 
-Copiá archivos **WAV, MP3 o FLAC** a la carpeta **`music/`** de la app
-(`PPSA99515/music/` en el pendrive) y tocá cuadrado en la página Música. Cualquier
-frecuencia (se resamplea a 48 kHz). Un FLAC o WAV de **6 u 8 canales** se reproduce con
-sus canales originales: es la mejor prueba de surround real.
+La app busca archivos **WAV, MP3 o FLAC** sola, con todas las subcarpetas, en:
+- la carpeta **`music/`** de la app (`PPSA99515/music/`);
+- las carpetas de la página **Carpetas**. Por defecto son `/data/surround-test/music` y
+  los dos primeros USB **enteros** (`/mnt/usb0` y `/mnt/usb1`). Ahí aparecen también los
+  USB y discos conectados y sus carpetas: con **X** agregás o quitás una (por ejemplo,
+  solo `/mnt/usb0/Musica`) y la búsqueda se hace de nuevo. La lista se guarda en
+  `/data/surround-test/carpetas.txt`, que también se puede editar a mano (una carpeta
+  por línea).
+
+Se saltean las carpetas ocultas, las de sistema y las de juegos o apps (`PPSA01234`,
+`CUSA01234`, `sce_sys`), así que un USB con juegos no demora la búsqueda. Hay un tope
+de 25 s y 2000 pistas. Cualquier frecuencia sirve (se resamplea a 48 kHz). Un FLAC o
+WAV de **6 u 8 canales** se reproduce con sus canales originales: es la mejor prueba de
+surround real.
 
 El formato se reconoce por el contenido, no por la extensión: un WAV o FLAC renombrado
 a `.mp3` suena igual. Un **M4A/AAC** (aunque diga `.mp3`, como pasó con `shadows.mp3`)
 o un OGG da un aviso claro: hay que convertirlo a MP3 o FLAC.
 
-Dentro de su sandbox, una app puede abrir archivos pero no **listar** carpetas
-(`EPERM`; en la 0.3 pasó con `/app0`, `/data` y `/mnt/usb0`). La app lo resuelve igual
-que OliSe Player, en este orden:
-1. Le pide a etaHEN el "jailbreak a pedido" (escribe su pid en
-   `/download0/etahen_jailbreak`). En la 0.3 etaHEN no respondió.
-2. Si etaHEN no responde, usa el cliente de **elevación de la plantilla**
-   (`src/elevation/`, de `examples/sandbox-elevation`): le pasa `lapy.elf` (que viene
-   en la carpeta de la app) al cargador de ELF local, puerto 9021, y verifica que puede
-   escribir y listar `/data` (plantilla, `docs/SANDBOX_ELEVATION.md`). La plantilla lo
-   probó en firmware 6.02 y 12.70; en 13.60 lo confirma esta prueba.
-3. Si ninguno funciona, queda el respaldo de **`music/index.txt`** (un nombre por línea).
+**Cómo busca sin poder listar carpetas.** Dentro de su sandbox, una app puede abrir
+archivos pero no **listar** carpetas (`EPERM`; en la 0.3 pasó con `/app0`, `/data` y
+`/mnt/usb0`). Desde la 0.5 la app trae su propio escáner, **`music-scan.elf`**: un
+payload chico que la app le manda al cargador de payloads de la consola
+(`127.0.0.1:9021`), como hace ProsperoStore con su `store-worker.elf`. El escáner corre
+fuera del sandbox, recorre las carpetas y deja la lista en
+`/data/surround-test/biblioteca.txt`. La app la lee y abre cada archivo por su ruta.
+Mientras busca, la app muestra la última lista conocida.
 
-Con permiso para listar, la app busca en `music/` de la app, en
-`/data/surround-test/music` y en el USB (`/surround`, `/music` o `/musica`).
-`system.txt` y `status.txt` dicen qué camino funcionó (`elevacion (lapy.elf): estado N
-via ...`; 0 = ok).
+Si el cargador no contesta (la página Carpetas lo dice), cargá **`music-scan.elf`** a
+mano con PLDMGR, con la app abierta o no. El artefacto lo trae suelto, junto al zip, y
+también está en la carpeta de la app. La app ve la lista nueva sola en menos de un segundo.
+
+Antes de eso la app prueba lo de OliSe Player: el "jailbreak a pedido" de etaHEN y la
+elevación de la plantilla con `lapy.elf`. Si alguno funciona, la app recorre las
+carpetas ella misma, sin escáner. `system.txt` y `status.txt` dicen qué camino se usó:
+`elevacion (lapy.elf)` y `escaner: pedido N...`. El respaldo de `music/index.txt` (un
+nombre por línea) sigue funcionando para la carpeta de la app.
 
 ## Uso
 
@@ -112,8 +124,12 @@ probar con el **tono de 120 Hz**, que queda por encima del corte típico.
 La última fila, **Altavoz del mando**, hace sonar la señal en el parlante del
 DualSense (puerto `PADSPK`, mono, con el usuario en primer plano).
 
-**Música:** X reproduce, círculo para, L2/R2 pista anterior o siguiente. La prueba de
-parlantes pausa la música mientras suena.
+**Música:** X reproduce, círculo para, L2/R2 pista anterior o siguiente, cuadrado busca
+de nuevo. La prueba de parlantes pausa la música mientras suena.
+
+**Carpetas:** arriba, las carpetas donde se busca (`[x]`) con cuántas pistas encontró
+cada una. Abajo, los USB y discos conectados y sus carpetas (`[ ]`). X agrega o quita
+una carpeta y vuelve a buscar; cuadrado busca de nuevo.
 
 **Mezcla:** modo de mezcla para archivos estéreo (Original = solo frontales; Upmix
 matriz = mid/side con retardo Haas a los surround; Todos los parlantes = copia a
@@ -144,6 +160,9 @@ problema, copiá la carpeta entera al pendrive con el explorador de archivos.
 | `system.txt` | Foto del arranque: carpeta de la app y de datos, VideoOut (qué paso falló y con qué código), versión de SDL, mandos, memoria directa, si se pueden listar carpetas, qué rutas existen y el estado del audio al arrancar. |
 | `status.txt` | El estado completo, reescrito cada 2 s: puerto, `GetPortState`, bloques y fallos, picos por canal, lo que suena, último error y la configuración en uso. Si la app se cuelga, queda el último. |
 | `tracks.txt` | Qué carpetas de música se probaron, con qué resultado (y el `errno` si falló) y la lista final de pistas. |
+| `carpetas.txt` | Las carpetas donde se busca música (página Carpetas). |
+| `biblioteca.txt` | La lista que dejó el escáner: las pistas y, en líneas con `#`, cuántas encontró en cada carpeta. |
+| `disponibles.txt` | Los USB y discos que vio el escáner, con sus carpetas de primer nivel. |
 | `crash.txt` | Solo si la app se cae: señal, dirección de la falla, registros `rip`/`rsp`/`rbp` y el último paso del arranque. Al abrir la app de nuevo pasa a `crash.prev.txt`. |
 | `config.txt` | La configuración guardada. |
 
