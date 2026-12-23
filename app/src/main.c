@@ -36,7 +36,7 @@
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.2"
+#define APP_VERSION "0.3"
 /* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
 #define TITLE_ID    "PPSA99515"
 
@@ -902,6 +902,7 @@ int main(int argc, char *argv[]) {
     SDL_SetMainReady();
 
     pick_data_dir();
+    diag_step("primera linea del log");
     lg("==== Surround Test " APP_VERSION " (" __DATE__ " " __TIME__ ") pid %d ====", (int)getpid());
     lg("datos en %s", g_data_dir);
     if (g_prev_crash) lg("la ejecucion anterior se cayo: ver crash.prev.txt");

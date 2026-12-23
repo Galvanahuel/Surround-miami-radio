@@ -51,9 +51,15 @@ make -C "$work" app \
     PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a" \
     USE_CCACHE="${USE_CCACHE:-0}"
 
-# 4. Copiar el resultado y agregar la carpeta music/ (como OliSe Player).
+# 3b. Cada import tiene que existir en la consola, y nada puede usar
+#     stdout (la 0.2 se caia en el primer printf). Ver tools/check_imports.py.
 rm -rf "$app/dist"
 mkdir -p "$app/dist"
+python3 "$app/tools/check_imports.py" "$work/build/llvm-pie.elf" \
+    "$work/.deps/native/ps5-payload-sdk/target/lib" \
+    "$work/tooling/native/runtime/api-surface.txt" "$app/dist/imports.txt"
+
+# 4. Copiar el resultado y agregar la carpeta music/ (como OliSe Player).
 cp -a "$work/dist/$title_id" "$app/dist/$title_id"
 out="$app/dist/$title_id"
 mkdir -p "$out/music"

@@ -65,32 +65,36 @@ int lg_open(const char *path) {
     return ok ? 0 : -1;
 }
 
-/* Segundos desde el primer mensaje: cada linea del log lleva su hora. */
-static double lg_clock(void) {
+/* Milisegundos desde el primer mensaje: cada linea del log lleva su hora. */
+static long lg_clock_ms(void) {
     static struct timespec t0;
     static int started;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     if (!started) { t0 = t; started = 1; }
-    return (double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) / 1e9;
+    return (long)(t.tv_sec - t0.tv_sec) * 1000 + (long)(t.tv_nsec - t0.tv_nsec) / 1000000;
 }
 
+/* Solo al archivo. Nada de stdout/stderr/printf: el libc.prx de la
+ * plantilla (docs/RUNTIME_SHIM.md) es un shim que no exporta __stdoutp ni
+ * __stderrp, y la primera linea escrita con printf hacia caer la app
+ * (crash.txt de la 0.2: SIGSEGV en el arranque, log vacio). Se arma la
+ * linea con vsnprintf y se escribe con fputs + fflush, como OliSe Player. */
 void lg(const char *fmt, ...) {
+    char line[1024];
+    long ms = lg_clock_ms();
+    int n = snprintf(line, sizeof line, "[%6ld.%03ld] ", ms / 1000, ms % 1000);
+    if (n < 0) n = 0;
     va_list ap;
-    pthread_mutex_lock(&g_log_mx);
-    double now = lg_clock();
-    printf("[%8.3f] ", now);
-    if (g_log) fprintf(g_log, "[%8.3f] ", now);
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     va_end(ap);
-    putchar('\n');
-    fflush(stdout);
+    size_t len = strlen(line);
+    line[len] = '\n';
+    line[len + 1] = '\0';
+    pthread_mutex_lock(&g_log_mx);
     if (g_log) {
-        va_start(ap, fmt);
-        vfprintf(g_log, fmt, ap);
-        va_end(ap);
-        fputc('\n', g_log);
+        fputs(line, g_log);
         fflush(g_log);
     }
     pthread_mutex_unlock(&g_log_mx);

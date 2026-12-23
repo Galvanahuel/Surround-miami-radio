@@ -49,5 +49,8 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Copiar la carpeta PPSA99515 a /data/homebrew y abrir Surround Test desde el menu (ShadowMount+)
 - [ ] Si da CE-107750-0, poner la carpeta PPSA99515 en permisos 777 por FTP
 - [ ] Copiar musica a /data/homebrew/PPSA99515/music (o listarla en music/index.txt)
+- [ ] Probar la 0.3 de Surround Test desde la raiz del pendrive (corrige el crash al abrir)
+- [ ] Si la 0.3 se cae, mandar /data/surround-test (crash.txt, log.txt) y el debug.log de ShadowMount+
+- [ ] Copiar musica a PPSA99515/music en el pendrive (o listarla en music/index.txt)
 
 ## Completadas

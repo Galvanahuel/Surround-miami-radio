@@ -116,6 +116,6 @@ const char *au_mix_name(int m);
 const char *au_signal_name(int s);
 const char *au_user_name(int u);
 
-/* Log a stdout y al archivo abierto con lg_open (0 si lo pudo abrir). */
+/* Log solo al archivo abierto con lg_open (0 si lo pudo abrir); nunca a stdout. */
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int  lg_open(const char *path);

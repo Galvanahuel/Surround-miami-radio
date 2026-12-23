@@ -12,8 +12,9 @@ en la consola.**
 
 Igual que los homebrew que se instalan solos en el menú (ProsperoStore, OliSe Player,
 Stella PS5): es una carpeta `PPSA99515/` con `eboot.bin` firmado, `sce_module/libc.prx`
-y `sce_sys/` (`param.json` e `icon0.png`). ShadowMount+ la encuentra en
-`/data/homebrew/`, la registra y aparece en el menú principal como cualquier juego.
+y `sce_sys/` (`param.json` e `icon0.png`). ShadowMount+ la encuentra en la raíz del
+pendrive (o en `/data/homebrew/`), la registra y aparece en el menú principal como
+cualquier juego.
 
 La carpeta la arma la plantilla
 [ps5-native-app-boilerplate](https://github.com/BlackBearRevived/ps5-native-app-boilerplate)
@@ -27,27 +28,40 @@ sigue a OliSe Player, un reproductor de música hecho con la misma plantilla:
 - La app no sale sola: volver de `main` cuelga una app nativa (lo dice la plantilla).
   Se cierra con el botón PS.
 
-## Instalación
+## Instalación (con pendrive, sin FTP)
 
 1. Bajá el artefacto **`SurroundTest-PPSA99515`** de la última ejecución de GitHub
-   Actions. Adentro viene `PPSA99515.zip` (cada archivo guardado con permisos 777, como
-   el zip de la plantilla); descomprimilo y queda la carpeta `PPSA99515/`.
-2. Copiá la carpeta `PPSA99515` entera a **`/data/homebrew/`** (por FTP), de modo que
-   quede `/data/homebrew/PPSA99515/eboot.bin` (no una carpeta más adentro).
-3. Esperá unos segundos: ShadowMount+ la agrega al menú principal como
-   **Surround Test**. Abrila como cualquier juego.
+   Actions. Adentro viene `PPSA99515.zip`; descomprimilo y queda la carpeta `PPSA99515/`.
+2. Copiá la carpeta `PPSA99515` entera a la **raíz del pendrive**, de modo que quede
+   `PPSA99515/eboot.bin` en la raíz (no una carpeta más adentro).
+3. Conectá el pendrive a la consola. ShadowMount+ la detecta ("Instalando: Surround
+   Test") y aparece en el menú principal. Abrila como cualquier juego. El pendrive
+   tiene que quedar conectado: la app corre desde ahí.
 
-Si al abrirla sale **CE-107750-0**, la consola no la arranca porque los archivos no
-tienen permisos `777` (lo explica el README de ProsperoStore). Poné `PPSA99515` y todo
-lo que tiene adentro en `777` desde el programa de FTP y abrila de nuevo. El payload
-`ftpsrv` de ps5-payload-dev sube los archivos con esos permisos.
+**Actualizar a una versión nueva:** reemplazá la carpeta `PPSA99515` del pendrive por la
+nueva y volvé a conectarlo.
+
+Así está probado: con la 0.2, ShadowMount+ la instaló desde `/mnt/usb0/PPSA99515` y la
+abrió (su `debug.log`: "Installed NEW!", "game started").
+
+**Moverla a la consola (`/data/homebrew`).** En el `debug.log` que mandaste, el
+explorador de archivos hizo la mudanza a través de ShadowMount+ ("async game source
+move"): el primer intento falló con *File exists* (ya había una carpeta `PPSA99515` en
+`/data/homebrew`), el segundo terminó, ShadowMount+ borró el enlace al pendrive y después
+no volvió a registrar la copia nueva. Hasta que la app arranque bien conviene dejarla en
+el pendrive. Si más adelante la querés en la consola, borrá primero cualquier
+`/data/homebrew/PPSA99515` viejo, copiala ahí y mirá `/data/shadowmount/debug.log`.
+
+**"Permisos 777"** no es una carpeta: es un permiso de los archivos (lectura, escritura y
+ejecución para todos). Solo importa si la consola muestra el error **CE-107750-0** al
+abrirla. Desde el pendrive no pasó: la 0.2 arrancó (se cayó adentro, que es otra cosa).
 
 Si no aparece en el menú, mirá `/data/shadowmount/debug.log`.
 
 ### Música
 
 Copiá archivos **WAV, MP3 o FLAC** a la carpeta **`music/`** de la app
-(`/data/homebrew/PPSA99515/music/`) y tocá cuadrado en la página Música. Cualquier
+(`PPSA99515/music/` en el pendrive) y tocá cuadrado en la página Música. Cualquier
 frecuencia (se resamplea a 48 kHz). Un FLAC o WAV de **6 u 8 canales** se reproduce con
 sus canales originales: es la mejor prueba de surround real.
 
@@ -98,7 +112,7 @@ un vúmetro por canal físico con lo que se está mandando.
 
 Van a **`/data/surround-test/`** (si la app no puede escribir ahí, a su propio
 `/download0/surround-test`; la página Puerto muestra cuál usó). Para revisar un
-problema, bajá la carpeta entera por FTP.
+problema, copiá la carpeta entera al pendrive con el explorador de archivos.
 
 | Archivo | Qué tiene |
 |---|---|
@@ -112,6 +126,16 @@ problema, bajá la carpeta entera por FTP.
 
 El informe de crash es un port a C del ejemplo `crash-report` de la plantilla, en la
 versión de ProsperoStore: el manejador de señales no reserva memoria ni usa stdio.
+ShadowMount+ también anota la caída en su `debug.log` (`[MDBG] game error`, con `RIP`).
+
+**La app nunca escribe a stdout/stderr** (nada de `printf`). En la 0.2 la primera línea
+del log iba también a stdout y ahí se caía: `crash.txt` y el `debug.log` de ShadowMount+
+dan `SIGSEGV` con `RIP 0x4005e7`, y reproduciendo el enlace de la plantilla esa dirección
+cae dentro de `lg()`. stdout no está inicializado en una app nativa de esta plantilla (su
+propio código nunca usa `printf`). Desde la 0.3, `tools/check_imports.py` corre en cada
+build: hace fallar la compilación si algo importa `stdout`/`stdin`, y si algún import de
+`libc` no existe en el `libc.prx` de la plantilla. La lista de imports queda en
+`dist/imports.txt`.
 
 ## Plan de prueba, en orden
 

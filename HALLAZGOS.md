@@ -391,3 +391,23 @@ código y la documentación de proyectos que funcionan en consola:
   con los headers del SDK no enlaza en una app nativa.
 - Se descartan el lanzamiento por websrv y el tile propio experimental
   (`install-icon.elf`). El CI ya no compila `payload/` ni `mod/`.
+
+## La 0.2 se caía al abrir: printf a stdout (23/12/2026)
+
+- Síntoma: pantalla negra, error y "la aplicación dejó de funcionar". `crash.txt` y el
+  `debug.log` de ShadowMount+ (`[MDBG] game error`) coinciden: SIGSEGV, escritura en
+  `0x100016402`, `RIP 0x4005e7`, último paso "arranque", `log.txt` vacío.
+- Reproduciendo el enlace de la plantilla (mismo `ps5-pie.ld`, mismo orden de objetos)
+  `0x5e7` cae dentro de `lg()`, en la parte que escribía a stdout (`printf`, `putchar`).
+- stdout no está inicializado en una app nativa de la plantilla: su `libc.prx` es un shim
+  (`docs/RUNTIME_SHIM.md`) y el código de la plantilla nunca usa `printf` (el
+  self-update-helper escribe con `write(STDOUT_FILENO)`). OliSe escribe a un archivo.
+- En el enlace real, las funciones de libc van a `libSceLibcInternal` (está antes que
+  `libc_stub_weak` en el orden de DT_NEEDED); el conversor asigna cada símbolo al primer
+  módulo de DT_NEEDED que lo exporta (`sce_module_writer.cpp`).
+- Arreglo (0.3): `lg()` solo escribe al archivo. `tools/check_imports.py` corre en cada
+  build y falla si algo importa `__stdoutp`/`__stdinp` o un símbolo de `libc` que el shim
+  no exporta.
+- ShadowMount+ instala bien desde la raíz del pendrive. La mudanza a `/data/homebrew` con
+  el explorador pasó por la API de ShadowMount+ ("async game source move"): falló una vez
+  con *File exists* y, al completarse, la copia en `/data/homebrew` no se volvió a registrar.
