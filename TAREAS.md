@@ -37,5 +37,13 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Averiguar por que sceUserServiceGetInitialUser devuelve uid=-1
 - [ ] Probar una combinacion por carga de payload (cerrar el mod entre prueba y prueba)
 - [ ] Entender por que el puerto de 8 canales abre en un arranque y falla en el siguiente
+- [ ] Compilar la app Surround Test en GitHub Actions y bajar el artefacto SurroundTest
+- [ ] Copiar SurroundTest a /data/homebrew y abrirla desde el Homebrew Launcher de websrv
+- [ ] Probar en la app el tono por S16 estereo: confirma si un proceso lanzado como app saca audio
+- [ ] Probar en la app S16 8 canales y anotar cuantos canales informa la salida del sistema
+- [ ] Recorrer los 8 indices con la prueba de parlantes y anotar que parlante es cada uno
+- [ ] Comparar el orden de S16 8CH contra S16 8CH STD y guardar el mapa correcto
+- [ ] Reproducir un FLAC o WAV de 6 canales para verificar surround discreto real
+- [ ] Probar install-icon.elf (tile propio, experimental) y anotar si el icono lanza la app
 
 ## Completadas

@@ -321,3 +321,44 @@ convivir con el jailbreak. **Es falso.** Lo decían varios medios, pero los mods
 corren sobre el build de lanzamiento en firmware 13.60 y anteriores. El requisito de
 14.x que reportó la prensa aplica a otra cosa (presumiblemente PSN o builds parcheados),
 no a correr el juego offline.
+
+## Cambio de rumbo: app homebrew antes que el mod (22/12/2026)
+
+La ultima prueba del payload colgo la consola (antes se habia cortado la musica del
+menu; en ese arranque `sceAudioOutInit` dio `0x80260002` = BUSY y todos los open
+`0x8026000F` = NOT_INIT). Se pauso el mod y se hizo **Surround Test** (`app/`), una app
+con icono que reproduce musica y tonos por todos los parlantes. Todo lo que sigue sale
+de leer el codigo fuente de cada proyecto (clonado), no de memoria.
+
+### Por que el payload no sonaba (hipotesis principal)
+
+- Los homebrew que SI suenan en PS5 (RetroArch, FFplay, Nativehbl) usan el backend de
+  SDL-PS5 (`src/audio/ps5/SDL_ps5audio.c`), que abre **exactamente igual** que
+  nosotros: `sceAudioOutOpen(0xFF, MAIN, 0, n, 48000, fmt)`, solo mono o estereo.
+- La diferencia es como se lanzan. websrv (`src/ps5/hbldr.c`) no los carga como
+  payload: crea la app falsa `FAKE00000` (eboot de PSNow), la lanza con
+  `sceSystemServiceLaunchApp` y el usuario en primer plano, la frena con ptrace antes
+  de `main()` y ejecuta el ELF adentro. O sea, corren como **app grande** con foco.
+- Nuestro payload corria como proceso suelto de elfldr. No esta probado que esa sea la
+  causa del silencio; la app es justamente el experimento que lo decide.
+
+### Datos verificados
+
+- Homebrew en websrv: carpeta en `/data/homebrew`, `/mnt/usbN/homebrew` o
+  `/mnt/extN/homebrew` con `homebrew.js` o `eboot.elf` y `sce_sys/icon0.png`
+  (`assets/localStore.js`). `homebrew.js` devuelve `{path, cwd, env, args}`.
+- El tile "Homebrew Launcher" es `/user/app/FAKE00000` con `deeplinkUri`
+  `http://127.0.0.1:8080`, instalado con `sceAppInstUtilAppInstallTitleDir`
+  (NID `Wudg3Xe3heE`) y authid `0x4801000000000013` (`src/ps5/sys.c`).
+- Codigos de error (shadPS4 `audioout_error.h`, fpPS4): `0x80260002` BUSY,
+  `0x8026000E` ALREADY_INIT, `0x8026000F` NOT_INIT, `0x80260011` SYSTEM_RESOURCE.
+  `0x80940004` y `0x809B00FF` no aparecen en ninguna fuente.
+- Formatos: 0/1/2 = S16 mono/estereo/8CH, 3/4/5 = float, 6/7 = S16/float 8CH STD.
+  8CH = L R C LFE LS RS LE RE; STD intercambia los pares 4-5 y 6-7 (shadPS4
+  `audioout.cpp`, fpPS4). Sale de emuladores, no de hardware: se confirma con la
+  prueba de parlantes de la app.
+- `sceAudioOutGetPortState` devuelve en `channel` los canales de la salida real
+  (struct de 32 bytes, shadPS4/fpPS4): la app lo muestra.
+- En PS5, SDL no renombra `main` (`include/SDL_main.h` no tiene rama PS5): hay que
+  ocultar el splash y salir con `sceSystemServiceLoadExec("exit", 0)` a mano.
+- Ningun homebrew publico de PS5 abre 8 canales. Ese sigue siendo el punto sin probar.

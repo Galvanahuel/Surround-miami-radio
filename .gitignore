@@ -10,3 +10,7 @@ logs/
 # artefactos de los tests del menu web
 mod/tests/page.html
 mod/tests/page.js
+
+# app Surround Test
+app/src/*.o
+app/dist/

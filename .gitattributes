@@ -11,3 +11,6 @@ Makefile text eol=lf
 # binarios que traigamos de la consola
 *.elf binary
 *.bin binary
+*.js      text eol=lf
+*.py      text eol=lf
+*.png     binary
