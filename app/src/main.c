@@ -1,13 +1,17 @@
-/* Surround Test - app homebrew para PS5 que reproduce musica y senales de
- * prueba por todos los parlantes del sistema.
+/* Surround Test - app nativa de PS5 que reproduce musica y senales de prueba
+ * por todos los parlantes del sistema.
  *
- * Se lanza desde el Homebrew Launcher de websrv (ps5-payload-dev/websrv), que
- * arranca una app real con el usuario en primer plano y ejecuta este ELF
- * dentro (src/ps5/hbldr.c). La interfaz es SDL2 de ps5-payload-dev
- * (rama release-2.30.x-ps5) con renderer por software, como Nativehbl.
- * En PS5 SDL no renombra main a SDL_main (include/SDL_main.h no tiene rama
- * PS5), asi que este main es el punto de entrada real: hacemos a mano lo que
- * haria src/main/ps5/SDL_ps5_main.c (ocultar el splash, LoadExec "exit").
+ * Se arma como una app instalable (eboot.bin + sce_sys/) con la plantilla
+ * ps5-native-app-boilerplate de BlackBearReloaded, y se instala sola en el
+ * menu con ShadowMount+ al copiar su carpeta a /data/homebrew/. Es el mismo
+ * camino que siguen ProsperoStore y OliSe Player.
+ *
+ * Como en OliSe Player (src/main.cpp, un reproductor hecho con la misma
+ * plantilla y la SDL2 de pacbrew):
+ *  - SDL solo para el mando, los eventos y el reloj; la pantalla va por
+ *    VideoOut directo (video.c), porque el video de SDL no anda en una app;
+ *  - nunca se vuelve de main ni se llama a exit: la plantilla avisa que eso
+ *    cuelga la app (docs/TROUBLESHOOTING.md). Se cierra con el boton PS.
  * El audio NO pasa por SDL: su backend de PS5 solo abre mono o estereo
  * (SDL_ps5audio.c), asi que audio.c usa sceAudioOut directo.
  */
@@ -22,77 +26,51 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <SDL.h>
+#include <SDL2/SDL.h>
 
 #include "audio.h"
 #include "decode.h"
+#include "diag.h"
+#include "video.h"
 
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.1"
-#define DATA_DIR    "/data/surround-test"
-#define LOG_PATH    DATA_DIR "/log.txt"
-#define CFG_PATH    DATA_DIR "/config.txt"
+#define APP_VERSION "0.2"
+/* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
+#define TITLE_ID    "PPSA99515"
 
-#define SCR_W 1920
-#define SCR_H 1080
+#define SCR_W VID_W
+#define SCR_H VID_H
 
 int sceUserServiceInitialize(void *);
-int sceSystemServiceHideSplashScreen(void);
-int sceSystemServiceLoadExec(const char *, const char **);   /* SDL_ps5_main.c */
+size_t sceKernelGetDirectMemorySize(void);
 
 /* Botones del joystick de SDL-PS5: indice en btn_map[] de
- * src/joystick/ps5/SDL_ps5joystick.c */
+ * src/joystick/ps5/SDL_ps5joystick.c (los mismos que usa OliSe, src/app.h) */
 enum {
     B_CROSS = 0, B_CIRCLE = 1, B_SQUARE = 2, B_TRIANGLE = 3,
     B_OPTIONS = 6, B_L1 = 9, B_R1 = 10,
     B_UP = 11, B_DOWN = 12, B_LEFT = 13, B_RIGHT = 14,
     B_L2 = 15, B_R2 = 16, B_MAX = 17
 };
+/* L2 y R2 llegan como botones 15 y 16 y ademas como ejes 4 y 5
+ * (SDL_ps5joystick.c): se usan solo los botones. */
 
 /* ----------------------------------------------------------- colores */
 
-typedef struct { Uint8 r, g, b; } rgb_t;
-static const rgb_t C_BG     = { 0x10, 0x14, 0x18 };
-static const rgb_t C_PANEL  = { 0x1c, 0x23, 0x2b };
-static const rgb_t C_SEL    = { 0x24, 0x3b, 0x55 };
-static const rgb_t C_TEXT   = { 0xe6, 0xe6, 0xe6 };
-static const rgb_t C_DIM    = { 0x8a, 0x96, 0xa3 };
-static const rgb_t C_ACCENT = { 0x4f, 0xc3, 0xf7 };
-static const rgb_t C_GREEN  = { 0x66, 0xbb, 0x6a };
-static const rgb_t C_RED    = { 0xef, 0x53, 0x50 };
-static const rgb_t C_YELLOW = { 0xff, 0xca, 0x28 };
-
-static SDL_Window   *g_win;
-static SDL_Renderer *g_ren;
-static SDL_Texture  *g_font;
+typedef uint32_t rgb_t;
+#define C_BG     VID_RGB(0x10, 0x14, 0x18)
+#define C_PANEL  VID_RGB(0x1c, 0x23, 0x2b)
+#define C_SEL    VID_RGB(0x24, 0x3b, 0x55)
+#define C_TEXT   VID_RGB(0xe6, 0xe6, 0xe6)
+#define C_DIM    VID_RGB(0x8a, 0x96, 0xa3)
+#define C_ACCENT VID_RGB(0x4f, 0xc3, 0xf7)
+#define C_GREEN  VID_RGB(0x66, 0xbb, 0x6a)
+#define C_RED    VID_RGB(0xef, 0x53, 0x50)
+#define C_YELLOW VID_RGB(0xff, 0xca, 0x28)
 
 /* ------------------------------------------------------------- texto */
-
-static int font_build(void) {
-    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, 128, 128, 32, SDL_PIXELFORMAT_RGBA8888);
-    if (!s) return -1;
-    SDL_LockSurface(s);
-    for (int cp = 0; cp < 256; cp++) {
-        const char *g = NULL;
-        if (cp < 128) g = font8x8_basic[cp];
-        else if (cp >= 0xA0) g = font8x8_ext_latin[cp - 0xA0];
-        if (!g) continue;
-        int gx = (cp % 16) * 8, gy = (cp / 16) * 8;
-        for (int y = 0; y < 8; y++) {
-            Uint32 *row = (Uint32 *)((Uint8 *)s->pixels + (size_t)(gy + y) * s->pitch);
-            for (int x = 0; x < 8; x++)                       /* bit 0 = pixel izquierdo */
-                row[gx + x] = ((unsigned char)g[y] >> x) & 1 ? 0xFFFFFFFFu : 0x00000000u;
-        }
-    }
-    SDL_UnlockSurface(s);
-    g_font = SDL_CreateTextureFromSurface(g_ren, s);
-    SDL_FreeSurface(s);
-    if (!g_font) return -1;
-    SDL_SetTextureBlendMode(g_font, SDL_BLENDMODE_BLEND);
-    return 0;
-}
 
 /* Siguiente codepoint UTF-8 (solo hasta U+00FF; el resto sale como '?'). */
 static int utf8_next(const char **p) {
@@ -113,15 +91,30 @@ static int utf8_len(const char *s) {
     return n;
 }
 
+static const char *glyph(int cp) {
+    if (cp < 128) return font8x8_basic[cp];
+    if (cp >= 0xA0) return font8x8_ext_latin[cp - 0xA0];
+    return font8x8_basic['?'];
+}
+
+/* font8x8: bit 0 es el pixel de la izquierda. Cada tramo horizontal de bits
+ * encendidos se dibuja como un solo rectangulo. */
 static int text(int x, int y, int scale, rgb_t c, const char *s) {
-    SDL_SetTextureColorMod(g_font, c.r, c.g, c.b);
     int x0 = x;
     while (*s) {
-        int cp = utf8_next(&s);
-        SDL_Rect src = { (cp % 16) * 8, (cp / 16) * 8, 8, 8 };
-        SDL_Rect dst = { x, y, 8 * scale, 8 * scale };
-        SDL_RenderCopy(g_ren, g_font, &src, &dst);
+        const char *g = glyph(utf8_next(&s));
+        for (int row = 0; row < 8; row++) {
+            unsigned bits = (unsigned char)g[row];
+            int col = 0;
+            while (col < 8) {
+                if (!((bits >> col) & 1)) { col++; continue; }
+                int start = col;
+                while (col < 8 && ((bits >> col) & 1)) col++;
+                vid_rect(x + start * scale, y + row * scale, (col - start) * scale, scale, c);
+            }
+        }
         x += 8 * scale;
+        if (x >= SCR_W) break;
     }
     return x - x0;
 }
@@ -138,9 +131,138 @@ static int textf(int x, int y, int scale, rgb_t c, const char *fmt, ...) {
 }
 
 static void rect(int x, int y, int w, int h, rgb_t c) {
-    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
-    SDL_Rect r = { x, y, w, h };
-    SDL_RenderFillRect(g_ren, &r);
+    vid_rect(x, y, w, h, c);
+}
+
+/* ------------------------------------------------- texto de diagnostico */
+
+/* Buffer donde se arma system.txt, tracks.txt y status.txt. */
+typedef struct { char b[16384]; size_t n; } sbuf_t;
+
+static void sb_printf(sbuf_t *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sb_printf(sbuf_t *s, const char *fmt, ...) {
+    if (s->n >= sizeof s->b - 1) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(s->b + s->n, sizeof s->b - s->n, fmt, ap);
+    va_end(ap);
+    if (w > 0) s->n += (size_t)w;
+    if (s->n > sizeof s->b - 1) s->n = sizeof s->b - 1;
+}
+
+static sbuf_t g_sys;       /* system.txt: se completa durante el arranque */
+static sbuf_t g_trk;       /* tracks.txt: se rehace en cada busqueda */
+
+/* "existe / no existe (errno)" de una ruta, para system.txt */
+static void sb_stat(sbuf_t *s, const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        DIR *d = S_ISDIR(st.st_mode) ? opendir(path) : NULL;
+        int lerr = d ? 0 : errno;
+        if (d) closedir(d);
+        sb_printf(s, "  %-40s %s%s\n", path, S_ISDIR(st.st_mode) ? "carpeta" : "archivo",
+                  S_ISDIR(st.st_mode) ? (d ? ", se puede listar" : (lerr == EPERM ? ", NO se puede listar (EPERM)" : ", NO se puede listar")) : "");
+    } else {
+        sb_printf(s, "  %-40s no existe (errno %d)\n", path, errno);
+    }
+}
+
+/* ------------------------------------------------------------ carpetas */
+
+/* Donde guardar config y log. ShadowMount+ monta /data dentro del sandbox
+ * de la app (src/sm_fakelib.c, mount_sandbox_directory(..., "/data")); si
+ * no se puede escribir ahi, queda /download0, que es de la app
+ * (downloadDataSize en param.json, docs/PLATFORM_NOTES.md de la plantilla). */
+static char g_data_dir[64] = "/data/surround-test";
+static char g_log_path[96], g_cfg_path[96];
+
+/* La carpeta de la app (donde esta eboot.bin). Metodo de ProsperoStore
+ * (src/system/app_folder.cpp) y OliSe (src/appdir.cpp): probar candidatos
+ * buscando el eboot.bin propio. */
+static char g_app_dir[96] = "/app0";
+
+static int has_eboot(const char *dir) {
+    char p[160];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/eboot.bin", dir);
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void find_app_dir(void) {
+    static const char *cand[] = {
+        "/app0", "/system_ex/app/" TITLE_ID, "/mnt/sandbox/" TITLE_ID "_000/app0",
+    };
+    sb_printf(&g_sys, "\n[carpeta de la app]\n");
+    int found = 0;
+    for (size_t i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+        int e = has_eboot(cand[i]);
+        sb_printf(&g_sys, "  %-40s %s\n", cand[i], e ? "tiene eboot.bin" : "sin eboot.bin");
+        if (e && !found) {
+            snprintf(g_app_dir, sizeof g_app_dir, "%s", cand[i]);
+            found = 1;
+        }
+    }
+    if (found) lg("carpeta de la app: %s", g_app_dir);
+    else lg("no encontre eboot.bin en los candidatos; uso %s", g_app_dir);
+    sb_printf(&g_sys, "  usada: %s\n", g_app_dir);
+}
+
+static int g_prev_crash;   /* la ejecucion anterior dejo crash.txt */
+
+/* El log de la ejecucion anterior pasa a log.prev.txt y su crash.txt a
+ * crash.prev.txt, para que no se pierdan al arrancar de nuevo. */
+static int open_log_in(const char *dir) {
+    char a[128], b[128];
+    snprintf(a, sizeof a, "%s/log.txt", dir);
+    snprintf(b, sizeof b, "%s/log.prev.txt", dir);
+    rename(a, b);
+    snprintf(g_log_path, sizeof g_log_path, "%s", a);
+    return lg_open(g_log_path);
+}
+
+static void pick_data_dir(void) {
+    mkdir("/data/surround-test", 0777);
+    if (open_log_in(g_data_dir) != 0) {
+        snprintf(g_data_dir, sizeof g_data_dir, "/download0/surround-test");
+        mkdir(g_data_dir, 0777);
+        if (open_log_in(g_data_dir) != 0) {
+            snprintf(g_data_dir, sizeof g_data_dir, "/download0");
+            open_log_in(g_data_dir);
+        }
+    }
+    char a[128], b[128];
+    snprintf(a, sizeof a, "%s/crash.txt", g_data_dir);
+    snprintf(b, sizeof b, "%s/crash.prev.txt", g_data_dir);
+    g_prev_crash = rename(a, b) == 0;
+    int dr = diag_init(g_data_dir, APP_VERSION " (" __DATE__ " " __TIME__ ")");
+    snprintf(g_cfg_path, sizeof g_cfg_path, "%s/config.txt", g_data_dir);
+    char music[96];
+    snprintf(music, sizeof music, "%s/music", g_data_dir);
+    mkdir(music, 0777);
+    sb_printf(&g_sys, "[carpeta de datos]\n  %s\n  log: %s\n  config: %s\n  informe de crash: %s\n",
+              g_data_dir, g_log_path, g_cfg_path, dr == 0 ? "instalado" : "NO se pudo instalar");
+    if (g_prev_crash) sb_printf(&g_sys, "  la ejecucion anterior se cayo: ver crash.prev.txt\n");
+}
+
+/* Dentro del sandbox, ShadowMount+ deja abrir archivos pero no listar
+ * carpetas (EPERM). OliSe Player lo resuelve pidiendole a etaHEN el
+ * "jailbreak a pedido": escribir el pid en /download0/etahen_jailbreak y
+ * esperar a que /data se pueda listar (src/main.cpp, rama OLISE_GL). */
+static int g_can_list;
+
+static void request_listing(void) {
+    DIR *d = opendir("/data");
+    if (d) { closedir(d); g_can_list = 1; lg("listar /data: ya se puede"); return; }
+    FILE *req = fopen("/download0/etahen_jailbreak", "w");
+    if (!req) { lg("no pude escribir /download0/etahen_jailbreak (%d)", errno); return; }
+    fprintf(req, "%d", (int)getpid());
+    fclose(req);
+    for (int i = 0; i < 40 && !g_can_list; i++) {
+        SDL_Delay(50);
+        d = opendir("/data");
+        if (d) { closedir(d); g_can_list = 1; }
+    }
+    lg("pedido a etaHEN para listar carpetas: %s", g_can_list ? "concedido" : "sin respuesta en 2 s");
 }
 
 /* -------------------------------------------------------- config */
@@ -191,7 +313,7 @@ static void cfg_sanitize(au_cfg_t *c) {
 
 static void cfg_load(void) {
     au_default_cfg(&C);
-    FILE *f = fopen(CFG_PATH, "r");
+    FILE *f = fopen(g_cfg_path, "r");
     if (f) {
         char line[512];
         while (fgets(line, sizeof line, f)) {
@@ -212,7 +334,7 @@ static void cfg_load(void) {
             else if (!strcmp(k, "signal"))  C.signal = atoi(v);
         }
         fclose(f);
-        lg("config leida de %s", CFG_PATH);
+        lg("config leida de %s", g_cfg_path);
     }
     cfg_sanitize(&C);
     g_pend_fmt = C.fmt;
@@ -220,8 +342,8 @@ static void cfg_load(void) {
 }
 
 static int cfg_save(void) {
-    FILE *f = fopen(CFG_PATH, "w");
-    if (!f) { lg("no se pudo escribir %s: %d", CFG_PATH, errno); return -1; }
+    FILE *f = fopen(g_cfg_path, "w");
+    if (!f) { lg("no se pudo escribir %s: %d", g_cfg_path, errno); return -1; }
     fprintf(f, "# Surround Test " APP_VERSION "\n");
     fprintf(f, "fmt=%d\nuser=%d\n", C.fmt, C.user_mode);
     fprintf(f, "map8=");   for (int i = 0; i < AU_NCH; i++) fprintf(f, "%d%s", C.map8[i], i < AU_NCH - 1 ? "," : "\n");
@@ -230,7 +352,7 @@ static int cfg_save(void) {
     fprintf(f, "mute=");   for (int i = 0; i < AU_NCH; i++) fprintf(f, "%d%s", C.mute[i], i < AU_NCH - 1 ? "," : "\n");
     fprintf(f, "master=%.2f\nmix=%d\nrear_ms=%d\nsignal=%d\n", (double)C.master, C.mix_mode, C.rear_ms, C.signal);
     fclose(f);
-    lg("config guardada en %s", CFG_PATH);
+    lg("config guardada en %s", g_cfg_path);
     return 0;
 }
 
@@ -243,9 +365,12 @@ static int cmp_path(const void *a, const void *b) {
     return strcasecmp((const char *)a, (const char *)b);
 }
 
-static void scan_dir(const char *dir) {
+static int scan_dir(const char *dir) {
     DIR *d = opendir(dir);
-    if (!d) return;
+    if (!d) {
+        if (errno != ENOENT) sb_printf(&g_trk, "  %-40s no se pudo listar (errno %d)\n", dir, errno);
+        return -1;
+    }
     struct dirent *e;
     int before = g_ntracks;
     while ((e = readdir(d)) && g_ntracks < AU_MAX_TRACKS) {
@@ -256,17 +381,59 @@ static void scan_dir(const char *dir) {
     }
     closedir(d);
     if (g_ntracks > before) lg("  %s: %d archivos", dir, g_ntracks - before);
+    sb_printf(&g_trk, "  %-40s listada: %d archivos de musica\n", dir, g_ntracks - before);
+    return g_ntracks - before;
+}
+
+/* <carpeta>/index.txt: un nombre de archivo por linea. Es el respaldo de
+ * OliSe (src/library.cpp, read_index) para cuando no se puede listar la
+ * carpeta: abrir un archivo por su nombre si funciona. */
+static void read_index(const char *dir) {
+    char path[AU_PATH_MAX];
+    snprintf(path, sizeof path, "%s/index.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) { sb_printf(&g_trk, "  %-40s sin index.txt (errno %d)\n", dir, errno); return; }
+    char line[256];
+    int before = g_ntracks, missing = 0;
+    while (fgets(line, sizeof line, f) && g_ntracks < AU_MAX_TRACKS) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = 0;
+        if (!n || line[0] == '#' || !dec_is_supported(line)) continue;
+        snprintf(g_tracks[g_ntracks], AU_PATH_MAX, "%s/%s", dir, line);
+        FILE *probe = fopen(g_tracks[g_ntracks], "rb");
+        if (!probe) { sb_printf(&g_trk, "    index.txt: no abre \"%s\" (errno %d)\n", line, errno); missing++; continue; }
+        fclose(probe);
+        g_ntracks++;
+    }
+    fclose(f);
+    lg("  %s: %d archivos (por index.txt)", dir, g_ntracks - before);
+    sb_printf(&g_trk, "  %-40s index.txt: %d archivos, %d no abren\n", dir, g_ntracks - before, missing);
 }
 
 static void scan_tracks(void) {
-    char dir[AU_PATH_MAX], cwd[AU_PATH_MAX];
-    /* Solo en minusculas: el USB suele ser exFAT/FAT, que no distingue
-     * mayusculas, y "Music" y "music" darian cada archivo dos veces. */
-    static const char *subs[] = { "surround", "music", "musica" };
+    char dir[AU_PATH_MAX];
     g_ntracks = 0;
+    g_trk.n = 0;
+    g_trk.b[0] = 0;
+    diag_step("buscando musica");
     lg("buscando musica...");
+    sb_printf(&g_trk, "Surround Test %s - busqueda de musica a los %.1f s\n", APP_VERSION, diag_uptime());
+    sb_printf(&g_trk, "se pueden listar carpetas: %s\n\n[carpetas]\n", g_can_list ? "si" : "no (ShadowMount+ da EPERM)");
+
+    /* 1. la carpeta music/ de la app */
+    snprintf(dir, sizeof dir, "%s/music", g_app_dir);
+    if (scan_dir(dir) <= 0) read_index(dir);
+
+    /* 2. la carpeta de datos */
+    snprintf(dir, sizeof dir, "%s/music", g_data_dir);
+    if (scan_dir(dir) <= 0) read_index(dir);
+
+    /* 3. USB y disco extendido (solo si se pueden listar). Solo carpetas en
+     * minusculas: el USB suele ser exFAT/FAT, que no distingue mayusculas,
+     * y "Music" y "music" darian cada archivo dos veces. */
+    static const char *subs[] = { "surround", "music", "musica" };
+    static const char *roots[] = { "/mnt/usb%d", "/mnt/ext%d" };
     for (int i = 0; i < 8; i++) {
-        static const char *roots[] = { "/mnt/usb%d", "/mnt/ext%d" };
         for (int r = 0; r < 2; r++) {
             char root[64];
             snprintf(root, sizeof root, roots[r], i);
@@ -276,11 +443,7 @@ static void scan_tracks(void) {
             }
         }
     }
-    scan_dir(DATA_DIR "/music");
-    if (getcwd(cwd, sizeof cwd)) {
-        snprintf(dir, sizeof dir, "%s/music", cwd);
-        scan_dir(dir);
-    }
+
     qsort(g_tracks, (size_t)g_ntracks, AU_PATH_MAX, cmp_path);
     int w = 0;                       /* duplicados (iguales sin mayusculas) */
     for (int i = 0; i < g_ntracks; i++) {
@@ -291,6 +454,9 @@ static void scan_tracks(void) {
     g_ntracks = w;
     au_set_tracks(g_tracks, g_ntracks);
     lg("pistas encontradas: %d", g_ntracks);
+    sb_printf(&g_trk, "\n[pistas: %d]\n", g_ntracks);
+    for (int i = 0; i < g_ntracks; i++) sb_printf(&g_trk, "  %3d  %s\n", i, g_tracks[i]);
+    diag_write("tracks.txt", g_trk.b);
 }
 
 /* ------------------------------------------------------------ paginas */
@@ -302,7 +468,6 @@ static int  g_page;
 static int  g_fmt_view = AU_FMT_S16_8CH;   /* formato del puerto abierto (o el configurado) */
 static int  g_sel[PG_COUNT];
 static int  g_scroll[PG_COUNT];
-static int  g_quit;
 static char g_toast[160];
 static Uint32 g_toast_until;
 
@@ -315,7 +480,7 @@ static void toast(const char *msg) {
 enum { MX_MODE, MX_MASTER, MX_REAR, MX_GAIN0, MX_MAP0 = MX_GAIN0 + AU_NCH,
        MX_RESETMAP = MX_MAP0 + AU_NCH, MX_ROWS };
 /* filas de la pagina Puerto */
-enum { PT_FMT, PT_USER, PT_APPLY, PT_SAVE, PT_EXIT, PT_ROWS };
+enum { PT_FMT, PT_USER, PT_APPLY, PT_SAVE, PT_ROWS };
 
 static int page_rows(int pg) {
     switch (pg) {
@@ -407,9 +572,7 @@ static void on_button(int b) {
             au_request_reopen();
             toast("Reabriendo el puerto...");
         } else if (r == PT_SAVE && b == B_CROSS) {
-            toast(cfg_save() == 0 ? "Configuración guardada en " CFG_PATH : "No se pudo guardar la configuración");
-        } else if (r == PT_EXIT && b == B_CROSS) {
-            g_quit = 1;
+            toast(cfg_save() == 0 ? "Configuración guardada" : "No se pudo guardar la configuración");
         }
     }
 }
@@ -554,10 +717,12 @@ static void draw_page_music(const au_status_t *st) {
     if (!g_ntracks) {
         int y = LIST_Y + 40;
         text(56, y, BODY, C_TEXT, "No encontré archivos de música (WAV, MP3 o FLAC)."); y += LINE * 2;
-        text(56, y, SMALL, C_DIM, "Ponelos en una de estas carpetas y tocá cuadrado:"); y += LINE;
-        text(76, y, SMALL, C_TEXT, "USB: /surround, /music o /musica"); y += LINE;
-        text(76, y, SMALL, C_TEXT, DATA_DIR "/music"); y += LINE;
-        text(76, y, SMALL, C_TEXT, "la carpeta de la app: music/"); y += LINE * 2;
+        text(56, y, SMALL, C_DIM, "Ponelos en la carpeta music/ de la app y tocá cuadrado:"); y += LINE;
+        textf(76, y, SMALL, C_TEXT, "/data/homebrew/%s/music/", TITLE_ID); y += LINE;
+        text(56, y, SMALL, C_DIM, "Si la consola no deja listar la carpeta, escribí los nombres de los archivos,"); y += LINE;
+        text(56, y, SMALL, C_DIM, "uno por línea, en music/index.txt."); y += LINE;
+        if (g_can_list) { textf(56, y, SMALL, C_DIM, "También sirven %s/music y el USB: /surround, /music o /musica", g_data_dir); y += LINE; }
+        y += LINE;
         text(56, y, SMALL, C_DIM, "Un FLAC o WAV de 6 u 8 canales se reproduce con sus canales originales.");
         return;
     }
@@ -614,7 +779,6 @@ static void draw_page_port(const au_status_t *st) {
             case PT_USER:  textf(56, y, BODY, col, "Usuario:  < %s >", au_user_name(g_pend_user)); break;
             case PT_APPLY: text(56, y, BODY, col, "[ Aplicar: cerrar y reabrir el puerto ]"); break;
             case PT_SAVE:  text(56, y, BODY, col, "[ Guardar configuración ]"); break;
-            case PT_EXIT:  text(56, y, BODY, col, "[ Salir de la app ]"); break;
         }
     }
     y += 20;
@@ -627,11 +791,15 @@ static void draw_page_port(const au_status_t *st) {
     if (st->user_rc == 0) textf(56, y, SMALL, C_DIM, "Usuario en primer plano: %#x", (unsigned)st->fg_user);
     else textf(56, y, SMALL, C_DIM, "sceUserServiceGetForegroundUser -> %#x", (unsigned)st->user_rc);
     y += 28;
-    textf(56, y, SMALL, C_DIM, "Último sceAudioOutOutput -> %#x   ·   log: " LOG_PATH, (unsigned)st->last_out_rc);
+    textf(56, y, SMALL, C_DIM, "Último sceAudioOutOutput -> %#x", (unsigned)st->last_out_rc);
+    y += 28;
+    textf(56, y, SMALL, C_DIM, "Log: %.60s   ·   config: %.60s", g_log_path, g_cfg_path);
     y += 40;
     text(56, y, SMALL, C_DIM, "Si no se oye nada: probá primero S16 estéreo con el tono. Si eso suena,");
     y += 26;
     text(56, y, SMALL, C_DIM, "el proceso puede sacar audio y el problema es solo el formato de 8 canales.");
+    y += 40;
+    text(56, y, SMALL, C_DIM, "Para salir: botón PS y cerrar la app desde el menú de la consola.");
 }
 
 static void draw_footer(void) {
@@ -644,9 +812,10 @@ static void draw_footer(void) {
     }
     text(40, 822, SMALL, C_DIM, h);
     if (g_toast[0] && SDL_GetTicks() < g_toast_until) {
+        /* a la derecha de las pestanas, donde no tapa ninguna lista */
         int w = utf8_len(g_toast) * 8 * SMALL + 40;
-        rect(SCR_W - w - 40, 752, w, 44, C_ACCENT);
-        text(SCR_W - w - 20, 766, SMALL, C_BG, g_toast);
+        rect(SCR_W - w - 40, 164, w, 44, C_ACCENT);
+        text(SCR_W - w - 20, 178, SMALL, C_BG, g_toast);
     }
 }
 
@@ -655,8 +824,7 @@ static void draw(void) {
     au_get_status(&st);
     g_fmt_view = st.port >= 0 && st.fmt_open ? st.fmt_open : C.fmt;
 
-    SDL_SetRenderDrawColor(g_ren, C_BG.r, C_BG.g, C_BG.b, 255);
-    SDL_RenderClear(g_ren);
+    vid_clear(C_BG);
     draw_header(&st);
     switch (g_page) {
         case PG_SPK:   draw_page_spk(&st); break;
@@ -666,88 +834,191 @@ static void draw(void) {
     }
     draw_footer();
     draw_meters(&st);
-    SDL_RenderPresent(g_ren);
 }
 
 /* ---------------------------------------------------------------- main */
 
-/* Sin pantalla igual sirve: recorre los canales con tono durante un minuto. */
-static void headless_test(void) {
-    lg("sin video: hago el recorrido automatico de canales durante 60 s");
-    if (au_start(&C) != 0) return;
-    C.tone_auto = 1;
-    C.signal = SIG_TONE_440;
-    au_set_cfg(&C);
-    for (int i = 0; i < 60; i++) sleep(1);
+/* -------------------------------------------------------- status.txt */
+
+static unsigned long g_frames, g_frame_fail;
+static int g_joysticks, g_last_button = -1;
+static int g_vstep, g_vrc;
+
+static void write_status(void) {
+    static sbuf_t sb;
+    au_status_t st;
+    au_get_status(&st);
+    sb.n = 0;
+    sb.b[0] = 0;
+    sb_printf(&sb, "Surround Test %s - estado a los %.1f s\n\n", APP_VERSION, diag_uptime());
+    sb_printf(&sb, "[app]\n  pagina %s, cuadros %lu, cuadros fallidos %lu, VideoOut paso %d rc %#x\n",
+              k_pg_name[g_page], g_frames, g_frame_fail, g_vstep, (unsigned)g_vrc);
+    sb_printf(&sb, "  mandos %d, ultimo boton %d, pistas %d, listar carpetas %s\n",
+              g_joysticks, g_last_button, g_ntracks, g_can_list ? "si" : "no");
+    sb_printf(&sb, "\n[puerto]\n  sceAudioOutInit %#x, sceUserServiceGetForegroundUser %#x (usuario %#x)\n",
+              (unsigned)st.init_rc, (unsigned)st.user_rc, (unsigned)st.fg_user);
+    sb_printf(&sb, "  ultimo sceAudioOutOpen %#x, SetVolume %#x, aperturas %d\n",
+              (unsigned)st.open_rc, (unsigned)st.vol_rc, st.opens);
+    if (st.port >= 0)
+        sb_printf(&sb, "  ABIERTO: handle %#x, %s, usuario %#x, %d canales\n",
+                  (unsigned)st.port, au_fmt_name(st.fmt_open), (unsigned)st.user_open, st.nch);
+    else
+        sb_printf(&sb, "  CERRADO\n");
+    sb_printf(&sb, "  GetPortState %#x: salida %#x (%s), %u canales, volumen %d\n",
+              (unsigned)st.ps_rc, st.ps_output, output_name(st.ps_output), st.ps_channel, st.ps_volume);
+    sb_printf(&sb, "  bloques %lu, fallos de sceAudioOutOutput %lu, ultimo rc %#x\n",
+              st.blocks, st.out_err, (unsigned)st.last_out_rc);
+    sb_printf(&sb, "  picos por indice fisico:");
+    for (int k = 0; k < AU_NCH; k++) sb_printf(&sb, " %d=%.3f", k, (double)st.peak[k]);
+    sb_printf(&sb, "\n  tono sonando en el indice %d\n", st.tone_now);
+    sb_printf(&sb, "\n[musica]\n  %s pista %d: %s\n  %s  %.1f / %.1f s\n",
+              st.playing ? "sonando" : "parada", st.track, st.src, st.info, st.pos_s, st.len_s);
+    sb_printf(&sb, "  ultimo error: %s\n", st.err[0] ? st.err : "(ninguno)");
+    sb_printf(&sb, "\n[config en uso]\n  formato %s, usuario %s (pendientes: %s, %s)\n",
+              au_fmt_name(C.fmt), au_user_name(C.user_mode), au_fmt_name(g_pend_fmt), au_user_name(g_pend_user));
+    sb_printf(&sb, "  senal %s, tono en %d, recorrido %d, mezcla %s, volumen %.2f, retardo %d ms\n",
+              au_signal_name(C.signal), C.tone_phys, C.tone_auto, au_mix_name(C.mix_mode),
+              (double)C.master, C.rear_ms);
+    sb_printf(&sb, "  map8:  ");
+    for (int k = 0; k < AU_NCH; k++) sb_printf(&sb, " %d", C.map8[k]);
+    sb_printf(&sb, "\n  mapstd:");
+    for (int k = 0; k < AU_NCH; k++) sb_printf(&sb, " %d", C.mapstd[k]);
+    sb_printf(&sb, "\n  ganancia:");
+    for (int k = 0; k < AU_NCH; k++) sb_printf(&sb, " %.2f%s", (double)C.gain[k], C.mute[k] ? "(M)" : "");
+    sb_printf(&sb, "\n");
+    diag_write("status.txt", sb.b);
 }
 
-/* Salida como la de SDL_ps5_main.c: volver al menu de la consola. */
-static int app_exit(int code) {
-    lg("saliendo (%d)", code);
-    au_shutdown();
-    sceSystemServiceLoadExec("exit", 0);
-    return code;
+/* La plantilla: volver de main o llamar a exit cuelga la app. */
+static void idle_forever(void) {
+    diag_step("en espera (sin interfaz)");
+    for (;;) { write_status(); SDL_Delay(2000); }
 }
 
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
 
-    /* Lo primero que hace SDL_ps5_main.c. SDL_ps5video.c tambien lo llama al
-     * iniciar el video; aca cubre el caso sin video. */
-    sceSystemServiceHideSplashScreen();
+    /* Como OliSe (src/main.cpp): main es el punto de entrada real. */
+    SDL_SetMainReady();
 
-    mkdir(DATA_DIR, 0777);
-    mkdir(DATA_DIR "/music", 0777);
-    lg_open(LOG_PATH);
+    pick_data_dir();
     lg("==== Surround Test " APP_VERSION " (" __DATE__ " " __TIME__ ") pid %d ====", (int)getpid());
+    lg("datos en %s", g_data_dir);
+    if (g_prev_crash) lg("la ejecucion anterior se cayo: ver crash.prev.txt");
+    diag_step("carpeta de la app");
+    find_app_dir();
 
-    /* El user service antes que nada, con NULL como hacen websrv (sys.c),
+    /* El user service antes que el audio, con NULL como hacen websrv (sys.c),
      * SDL-PS5 (SDL_ps5joystick.c, que acepta 0x80960003 = ya inicializado),
      * Nativehbl (bootstrap.c) y el sample audio-wav de OpenOrbis. */
+    diag_step("sceUserServiceInitialize");
     int urc = sceUserServiceInitialize(NULL);
     lg("sceUserServiceInitialize -> %#x", (unsigned)urc);
 
-    g_tracks = calloc(AU_MAX_TRACKS, AU_PATH_MAX);
-    if (!g_tracks) { lg("sin memoria para la lista de pistas"); return app_exit(1); }
+    /* Pantalla primero (oculta el splash). */
+    diag_step("VideoOut");
+    int vrc = 0, vstep = vid_init(&vrc);
+    g_vstep = vstep;
+    g_vrc = vrc;
+    static const char *k_vsteps[] = { "ok", "sceVideoOutOpen", "memoria directa insuficiente (MiB)",
+                                      "sceKernelAllocateDirectMemory", "sceKernelMapDirectMemory",
+                                      "sceVideoOutRegisterBuffers2", "primer sceVideoOutSubmitFlip",
+                                      "primer sceVideoOutWaitVblank" };
+    if (vstep != 0) lg("VideoOut fallo en el paso %d, %s (%#x)", vstep, k_vsteps[vstep], (unsigned)vrc);
+    else lg("VideoOut ok");
 
+    /* SDL de a un subsistema, como OliSe, para saber cual falla. */
+    diag_step("SDL_Init");
+    const char *sdl_fail = NULL;
+    if (SDL_Init(0) != 0) sdl_fail = "SDL_Init(0)";
+    else if (SDL_InitSubSystem(SDL_INIT_TIMER) != 0) sdl_fail = "SDL_INIT_TIMER";
+    else if (SDL_InitSubSystem(SDL_INIT_EVENTS) != 0) sdl_fail = "SDL_INIT_EVENTS";
+    int sdl_ok = sdl_fail == NULL;
+    char sdl_err[160] = "";
+    if (!sdl_ok) {
+        snprintf(sdl_err, sizeof sdl_err, "%s: %s", sdl_fail, SDL_GetError());
+        lg("SDL fallo en %s", sdl_err);
+    } else {
+        diag_step("SDL joystick");
+        if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) != 0) {
+            snprintf(sdl_err, sizeof sdl_err, "SDL_INIT_JOYSTICK: %s", SDL_GetError());
+            lg("SDL joystick: %s", sdl_err);
+        } else {
+            g_joysticks = SDL_NumJoysticks();
+            lg("joysticks: %d", g_joysticks);
+            for (int i = 0; i < g_joysticks; i++) SDL_JoystickOpen(i);
+        }
+    }
+
+    diag_step("pedido a etaHEN para listar");
+    request_listing();
+
+    /* system.txt: la foto del arranque */
+    {
+        SDL_version sv;
+        SDL_GetVersion(&sv);
+        sb_printf(&g_sys, "\n[arranque]\n  version %s (%s %s), pid %d\n", APP_VERSION, __DATE__, __TIME__, (int)getpid());
+        sb_printf(&g_sys, "  sceUserServiceInitialize -> %#x\n", (unsigned)urc);
+        sb_printf(&g_sys, "  memoria directa: %zu MiB\n", sceKernelGetDirectMemorySize() >> 20);
+        sb_printf(&g_sys, "  VideoOut: paso %d (%s), rc %#x\n", vstep, k_vsteps[vstep], (unsigned)vrc);
+        sb_printf(&g_sys, "  SDL %d.%d.%d: %s\n", sv.major, sv.minor, sv.patch, sdl_err[0] ? sdl_err : "ok");
+        sb_printf(&g_sys, "  mandos: %d\n", g_joysticks);
+        sb_printf(&g_sys, "  listar carpetas (etaHEN): %s\n", g_can_list ? "si" : "no");
+        sb_printf(&g_sys, "\n[rutas]\n");
+        static const char *paths[] = {
+            "/app0", "/app0/music", "/app0/music/index.txt", "/data", "/data/homebrew",
+            "/data/surround-test", "/download0", "/mnt/usb0", "/mnt/usb1", "/mnt/ext0",
+        };
+        for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) sb_stat(&g_sys, paths[i]);
+    }
+
+    g_tracks = calloc(AU_MAX_TRACKS, AU_PATH_MAX);
+    if (!g_tracks) { lg("sin memoria para la lista de pistas"); vid_notify("Surround Test: sin memoria"); idle_forever(); }
+
+    diag_step("config");
     cfg_load();
     scan_tracks();
 
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_EVENTS) != 0) {
-        lg("SDL_Init: %s", SDL_GetError());
-        headless_test();
-        return app_exit(1);
+    /* El puerto de audio se abre recien ahora, con la pantalla lista: el
+     * mismo orden que Nativehbl y OliSe (video y despues audio). */
+    diag_step("au_start");
+    int arc = au_start(&C);
+    if (arc != 0) lg("no arranco el hilo de audio");
+    SDL_Delay(300);      /* que el hilo de audio intente abrir el puerto */
+    {
+        au_status_t st;
+        au_get_status(&st);
+        sb_printf(&g_sys, "\n[audio al arrancar]\n  hilo: %s\n  sceAudioOutInit %#x, sceAudioOutOpen %#x, puerto %d (%s)\n",
+                  arc == 0 ? "ok" : "NO arranco", (unsigned)st.init_rc, (unsigned)st.open_rc, st.port,
+                  st.port >= 0 ? au_fmt_name(st.fmt_open) : "cerrado");
+        sb_printf(&g_sys, "  GetPortState %#x: %u canales en la salida\n", (unsigned)st.ps_rc, st.ps_channel);
+        diag_write("system.txt", g_sys.b);
     }
-    g_win = SDL_CreateWindow("Surround Test", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                             SCR_W, SCR_H, SDL_WINDOW_FULLSCREEN);
-    if (g_win) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
-    if (!g_win || !g_ren || font_build() != 0) {
-        lg("video: %s", SDL_GetError());
-        headless_test();
-        SDL_Quit();
-        return app_exit(1);
-    }
-    SDL_RenderSetLogicalSize(g_ren, SCR_W, SCR_H);
-    lg("video ok, joysticks: %d", SDL_NumJoysticks());
-    for (int i = 0; i < SDL_NumJoysticks(); i++) SDL_JoystickOpen(i);
+    write_status();
 
-    /* El puerto de audio se abre recien ahora, con la ventana creada y el
-     * splash oculto: el mismo orden que Nativehbl (video y despues audio). */
-    if (au_start(&C) != 0) lg("no arranco el hilo de audio");
+    if (vstep != 0 || !sdl_ok) {
+        /* Sin pantalla o sin mando igual sirve: recorre los canales con tono. */
+        char msg[128];
+        snprintf(msg, sizeof msg, "Surround Test: sin %s (paso %d, %#x). Recorro los canales con tono.",
+                 vstep ? "pantalla" : "mando", vstep, (unsigned)vrc);
+        vid_notify(msg);
+        C.tone_auto = 1;
+        C.signal = SIG_TONE_440;
+        au_set_cfg(&C);
+        idle_forever();
+    }
 
     int held = -1;
-    Uint32 held_since = 0, last_rep = 0;
+    Uint32 held_since = 0, last_rep = 0, last_status = SDL_GetTicks();
+    diag_step("bucle principal");
 
-    while (!g_quit) {
+    for (;;) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             switch (e.type) {
-                case SDL_QUIT:
-                    g_quit = 1;
-                    break;
                 case SDL_JOYDEVICEADDED:
                     SDL_JoystickOpen(e.jdevice.which);
+                    g_joysticks = SDL_NumJoysticks();
                     lg("mando conectado (%d)", e.jdevice.which);
                     break;
                 case SDL_JOYDEVICEREMOVED:
@@ -756,6 +1027,7 @@ int main(int argc, char *argv[]) {
                     break;
                 case SDL_JOYBUTTONDOWN:
                     if (e.jbutton.button < B_MAX) {
+                        g_last_button = e.jbutton.button;
                         on_button(e.jbutton.button);
                         if (e.jbutton.button >= B_UP && e.jbutton.button <= B_RIGHT) {
                             held = e.jbutton.button;
@@ -774,14 +1046,19 @@ int main(int argc, char *argv[]) {
             on_button(held);
             last_rep = now;
         }
+        vid_begin();
         draw();
-        SDL_Delay(16);
+        if (vid_end() != 0) {
+            static int logged;      /* una sola vez: que el log no crezca sin limite */
+            if (!logged) { lg("fallo la presentacion de un cuadro (sigo intentando)"); logged = 1; }
+            g_frame_fail++;
+            SDL_Delay(100);
+        } else {
+            g_frames++;
+        }
+        if (now - last_status >= 2000) {
+            write_status();
+            last_status = now;
+        }
     }
-
-    au_shutdown();
-    SDL_DestroyTexture(g_font);
-    SDL_DestroyRenderer(g_ren);
-    SDL_DestroyWindow(g_win);
-    SDL_Quit();
-    return app_exit(0);
 }

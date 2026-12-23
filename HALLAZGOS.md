@@ -362,3 +362,32 @@ de leer el codigo fuente de cada proyecto (clonado), no de memoria.
 - En PS5, SDL no renombra `main` (`include/SDL_main.h` no tiene rama PS5): hay que
   ocultar el splash y salir con `sceSystemServiceLoadExec("exit", 0)` a mano.
 - Ningun homebrew publico de PS5 abre 8 canales. Ese sigue siendo el punto sin probar.
+
+## La app como app nativa instalable con ShadowMount+ (23/12/2026)
+
+El formato websrv (`homebrew.js` + ELF) no se instala con el flujo del usuario
+(copiar a `/data/homebrew` y que ShadowMount+ lo registre). Verificado en el
+código y la documentación de proyectos que funcionan en consola:
+
+- ShadowMount+ registra carpetas con `eboot.bin` y `sce_sys/param.json` en la raíz
+  (README, "Correct directory layout"), en `/data/homebrew`, `/mnt/usbN/homebrew`,
+  etc. Sin `sce_sys/icon0.png` no registra el título (README de PS5_Ghostship).
+- Las apps homebrew que se instalan así (ProsperoStore PPSA99000, OliSe Player,
+  Stella PS5, Fallout 2 CE, PICO-8) usan la plantilla
+  BlackBearRevived/ps5-native-app-boilerplate: `eboot.bin` como FSELF de
+  desarrollo + `sce_module/libc.prx` (runtime propio) + `sce_sys/`.
+- El video de SDL no funciona dentro de una app instalada (OliSe,
+  `src/display_native.cpp`): hay que dibujar por VideoOut directo. SDL sí sirve
+  para el mando, los eventos y el audio (OliSe).
+- Volver de `main` o llamar a `exit` cuelga la app (plantilla,
+  `docs/TROUBLESHOOTING.md`): se cierra con el botón PS.
+- Dentro del sandbox, ShadowMount+ monta `/data` y `/mnt/usbN`/`/mnt/extN`
+  (`src/sm_fakelib.c`), pero no deja listar carpetas (EPERM, OliSe
+  `src/library.cpp`). OliSe lo resuelve con `music/index.txt` y con el
+  "jailbreak a pedido" de etaHEN (`/download0/etahen_jailbreak`).
+- La consola solo arranca la app si sus archivos tienen permisos 777: si no,
+  CE-107750-0 (README de ProsperoStore).
+- La libc del sistema exporta `_Assert` y no `__assert`: un `assert()` compilado
+  con los headers del SDK no enlaza en una app nativa.
+- Se descartan el lanzamiento por websrv y el tile propio experimental
+  (`install-icon.elf`). El CI ya no compila `payload/` ni `mod/`.

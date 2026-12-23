@@ -1,7 +1,8 @@
-name: Build payloads
+name: Build Surround Test
 
-# Compila radio-diag.elf y radio-surround.elf y los deja como artefacto.
-# Basado en el CI oficial de ps5-payload-dev/elfldr.
+# Compila la app nativa Surround Test (carpeta PPSA99515 para ShadowMount+).
+# Los payloads viejos (payload/ y mod/) ya no se compilan: su código sigue en
+# el repo para cuando se retome el mod.
 
 on:
   push:
@@ -17,130 +18,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    # Fijado a propósito: ubuntu-latest puede pasar a una imagen sin clang-18
-    # en los repos, y el SDK lo necesita.
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Datos del runner
-        run: |
-          . /etc/os-release && echo "distro: $PRETTY_NAME"
-          echo "arch: $(uname -m)"
-          apt-cache policy clang-18 lld-18 | head -20 || true
-
-      - name: Checkout del SDK
-        uses: actions/checkout@v5
-        with:
-          repository: ps5-payload-dev/sdk
-          path: sdk
-
-      # El README del SDK pide bash, clang-18, lld-18 y wget.
-      - name: Instalar dependencias
-        run: |
-          sudo apt update
-          sudo apt install -y bash clang-18 lld-18 wget xxd
-          echo "--- versiones ---"
-          clang-18 --version | head -2
-          ld.lld-18 --version | head -1
-
-      - name: Instalar el SDK
-        working-directory: sdk
-        run: |
-          set -x
-          make DESTDIR=${{ runner.tool_cache }}/ps5-payload-sdk clean install
-          echo "PS5_PAYLOAD_SDK=${{ runner.tool_cache }}/ps5-payload-sdk" >> $GITHUB_ENV
-
-      # Corre pase lo que pase: si el SDK fallo, esto muestra que quedo instalado.
-      - name: Inspeccionar el SDK instalado
-        if: always()
-        run: |
-          SDK=${{ runner.tool_cache }}/ps5-payload-sdk
-          echo "== $SDK =="
-          ls -la "$SDK" 2>&1 || echo "no existe"
-          echo "== toolchain/ =="
-          ls -la "$SDK/toolchain/" 2>&1 || echo "no existe"
-          echo "== bin/ =="
-          ls -la "$SDK/bin/" 2>&1 | head -30 || echo "no existe"
-          echo "== prospero.mk =="
-          test -f "$SDK/toolchain/prospero.mk" && echo PRESENTE || echo AUSENTE
-
-      # Antes de compilar lo nuestro, probar un sample oficial. Si el sample
-      # tampoco compila, el problema es del SDK y no de nuestro codigo.
-      - name: Compilar un sample oficial (control)
-        run: |
-          make -C sdk/samples/hello_world clean all
-          ls -la sdk/samples/hello_world/*.elf
-
-      - name: Checkout del proyecto
-        uses: actions/checkout@v5
-        with:
-          path: repo
-
-      - name: Compilar radio-diag
-        run: make -C repo/payload clean all
-
-      - name: Compilar radio-surround
-        run: make -C repo/mod clean all
-
-      - name: Subir los .elf
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: payloads
-          path: |
-            repo/payload/radio-diag.elf
-            repo/mod/radio-surround.elf
-          if-no-files-found: warn
-
-  # La app Surround Test necesita SDL2, que viene en los paquetes de pacbrew.
-  # Se instala igual que en .github/workflows/wolf4sdl.yml de ps5-payload-dev/websrv:
-  # el tarball precompilado ps5-payload-dev.tar.gz descomprimido en /.
   app:
+    # Fijado a propósito, como el CI de la plantilla (tooling.yml): clang-18.
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout del proyecto
         uses: actions/checkout@v5
 
+      # La misma versión de Python que usa el CI de la plantilla.
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # La lista de la plantilla (README, "Prerequisites" y tooling.yml), más
+      # gcc y SDL2 de desarrollo para la prueba del motor de audio en la PC.
       - name: Instalar dependencias
         run: |
-          sudo apt update
-          sudo apt install -y bash clang-18 lld-18 build-essential wget libsdl2-dev python3
+          sudo apt-get update
+          sudo apt-get install --yes clang-18 lld-18 make ninja-build ccache pkg-config \
+              tar unzip wget curl git build-essential libsdl2-dev
 
       # El motor de audio real (audio.c + decode.c) contra stubs de sce*, en la PC.
       - name: Prueba del motor de audio en el host
-        run: |
-          python3 app/tests/make_wavs.py /tmp/wavs
-          gcc -O2 -Wall -Wextra -Wno-unused-parameter $(sdl2-config --cflags) \
-              -o /tmp/host_test app/tests/host_test.c app/src/audio.c app/src/decode.c -lm -lpthread
-          /tmp/host_test /tmp/wavs
+        run: make -C app test
 
-      - name: Instalar el toolchain de pacbrew (SDK + SDL2)
-        run: |
-          wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
-          sudo tar xf ps5-payload-dev.tar.gz -C /
-          ls /opt/ps5-payload-sdk/bin | grep -i sdl || true
-
-      - name: Flags de SDL2
-        run: make -C app print-sdl PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-
-      - name: Compilar la app
-        run: make -C app clean package PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-
-      - name: Compilar el instalador del icono
-        run: make -C app/installer clean all PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-
-      - name: Armar el artefacto
-        run: |
-          mkdir -p out
-          cp -r app/dist/SurroundTest out/
-          cp app/installer/install-icon.elf out/
-          find out -type f | sort
+      - name: Compilar la app (plantilla ps5-native-app-boilerplate)
+        run: make -C app
 
       - name: Subir la app
         uses: actions/upload-artifact@v4
         with:
-          name: SurroundTest
-          path: out/
+          name: SurroundTest-PPSA99515
+          # El zip, como hace la plantilla (tooling.yml): guarda cada archivo con
+          # permisos 0777, que el artefacto de GitHub no conserva en archivos sueltos.
+          path: app/dist/PPSA99515.zip
           if-no-files-found: error
+          retention-days: 30

@@ -1,47 +1,64 @@
 # Surround Test
 
-App homebrew para PS5 que reproduce música y señales de prueba por **todos los
+App nativa para PS5 que reproduce música y señales de prueba por **todos los
 parlantes** del sistema (5.1 / 7.1 por HDMI), con un menú en pantalla que se maneja
 con el mando. Sirve para comprobar, antes de volver al mod de GTA VI, que un proceso
 puede sacar audio multicanal y en qué orden quedan los canales.
 
-Pensado para firmware 13.60 con etaHEN + kstuff + websrv. **Todavía no se probó en la consola.**
+Pensado para firmware 13.60 con etaHEN + kstuff + ShadowMount+. **Todavía no se probó
+en la consola.**
 
-## Por qué una app y no un payload
+## Cómo está hecha
 
-El payload suelto abría el puerto de 8 canales, `sceAudioOutOutput` aceptaba los
-bloques al ritmo correcto, y **no se oía nada**. La diferencia con los homebrew que sí
-suenan (RetroArch, FFplay, Nativehbl, todos con el backend de audio de SDL-PS5, que
-abre el puerto exactamente igual: `sceAudioOutOpen(0xFF, MAIN, 0, n, 48000, fmt)`) es
-cómo se lanzan. websrv no los carga como payload: arranca una **app de verdad** con el
-usuario en primer plano (`sceSystemServiceLaunchApp`) y ejecuta el ELF adentro
-(`src/ps5/hbldr.c`). Esta app se lanza de esa forma.
+Igual que los homebrew que se instalan solos en el menú (ProsperoStore, OliSe Player,
+Stella PS5): es una carpeta `PPSA99515/` con `eboot.bin` firmado, `sce_module/libc.prx`
+y `sce_sys/` (`param.json` e `icon0.png`). ShadowMount+ la encuentra en
+`/data/homebrew/`, la registra y aparece en el menú principal como cualquier juego.
+
+La carpeta la arma la plantilla
+[ps5-native-app-boilerplate](https://github.com/BlackBearRevived/ps5-native-app-boilerplate)
+(la base de ProsperoStore), fijada en un commit en `tools/build_native.sh`. Lo demás
+sigue a OliSe Player, un reproductor de música hecho con la misma plantilla:
+- La pantalla va por **VideoOut directo** (`src/video.c`), como la plantilla: el video
+  de SDL no funciona dentro de una app instalada.
+- **SDL2** de pacbrew solo para el mando, los eventos y el reloj.
+- El audio va por **`sceAudioOut` directo** (`src/audio.c`), porque el backend de audio
+  de SDL solo abre mono o estéreo.
+- La app no sale sola: volver de `main` cuelga una app nativa (lo dice la plantilla).
+  Se cierra con el botón PS.
 
 ## Instalación
 
-1. Bajá el artefacto `SurroundTest` del workflow de GitHub Actions. Trae:
-   - `SurroundTest/` (la app: `surround-test.elf`, `homebrew.js`, `sce_sys/icon0.png`)
-   - `install-icon.elf` (opcional, ver más abajo)
-2. Copiá la carpeta `SurroundTest` entera a **`/data/homebrew/SurroundTest`** (por FTP),
-   o a **`homebrew/SurroundTest`** en la raíz del USB.
-3. Con websrv corriendo, abrí el tile **Homebrew Launcher** del menú principal (o
-   `http://IP-DE-LA-PS5:8080` desde el celular) y elegí **Surround Test**.
+1. Bajá el artefacto **`SurroundTest-PPSA99515`** de la última ejecución de GitHub
+   Actions. Adentro viene `PPSA99515.zip` (cada archivo guardado con permisos 777, como
+   el zip de la plantilla); descomprimilo y queda la carpeta `PPSA99515/`.
+2. Copiá la carpeta `PPSA99515` entera a **`/data/homebrew/`** (por FTP), de modo que
+   quede `/data/homebrew/PPSA99515/eboot.bin` (no una carpeta más adentro).
+3. Esperá unos segundos: ShadowMount+ la agrega al menú principal como
+   **Surround Test**. Abrila como cualquier juego.
 
-websrv busca apps en `/data/homebrew`, `/mnt/usbN/homebrew` y `/mnt/extN/homebrew`
-(`assets/localStore.js`). Si una carpeta tiene `homebrew.js`, lo usa para el título y
-para lanzar el ELF con su carpeta como directorio de trabajo.
+Si al abrirla sale **CE-107750-0**, la consola no la arranca porque los archivos no
+tienen permisos `777` (lo explica el README de ProsperoStore). Poné `PPSA99515` y todo
+lo que tiene adentro en `777` desde el programa de FTP y abrila de nuevo. El payload
+`ftpsrv` de ps5-payload-dev sube los archivos con esos permisos.
+
+Si no aparece en el menú, mirá `/data/shadowmount/debug.log`.
 
 ### Música
 
-Copiá archivos **WAV, MP3 o FLAC** a cualquiera de estas carpetas y tocá cuadrado en
-la página Música:
+Copiá archivos **WAV, MP3 o FLAC** a la carpeta **`music/`** de la app
+(`/data/homebrew/PPSA99515/music/`) y tocá cuadrado en la página Música. Cualquier
+frecuencia (se resamplea a 48 kHz). Un FLAC o WAV de **6 u 8 canales** se reproduce con
+sus canales originales: es la mejor prueba de surround real.
 
-- en el USB: `/surround`, `/music` o `/musica`
-- `/data/surround-test/music`
-- `music/` dentro de la carpeta de la app
-
-Cualquier frecuencia (se resamplea a 48 kHz). Un FLAC o WAV de **6 u 8 canales** se
-reproduce con sus canales originales: es la mejor prueba de surround real.
+Dentro de su sandbox, una app puede abrir archivos pero ShadowMount+ no la deja
+**listar** carpetas (lo documenta OliSe Player). Por eso:
+- Al arrancar, la app le pide a etaHEN el "jailbreak a pedido" (escribe su pid en
+  `/download0/etahen_jailbreak`), igual que OliSe. Si etaHEN lo concede, la app lista
+  las carpetas y también busca en `/data/surround-test/music` y en el USB (`/surround`,
+  `/music` o `/musica`).
+- Si no, escribí los nombres de los archivos en **`music/index.txt`**, uno por línea:
+  la app abre cada archivo por su nombre.
 
 ## Uso
 
@@ -52,6 +69,7 @@ reproduce con sus canales originales: es la mejor prueba de surround real.
 | Izquierda / Derecha | Cambiar el valor de la fila |
 | X | Acción de la fila |
 | Triángulo | Cambiar la señal de prueba (tono 440 Hz, tono 60 Hz, ruido rosa) |
+| PS | Salir (cerrar la app desde el menú de la consola) |
 
 **Parlantes:** una fila por índice físico del puerto. X hace sonar la señal solo por
 ese índice; cuadrado los recorre todos solos (1,5 s cada uno); círculo para. Así
@@ -67,14 +85,33 @@ todos), volumen, retardo, ganancia y silencio por canal, y el **mapa** de cada c
 lógico al índice físico.
 
 **Puerto:** formato (S16 o float, en estéreo, 8 canales u 8 canales STD), usuario
-(sistema `0xFF` o el usuario en primer plano), reabrir el puerto, guardar la
-configuración y salir. Al reabrir, la app abre primero el puerto nuevo y recién
-después cierra el viejo: si el nuevo no abre, el viejo sigue sonando y aparece un
-aviso para guardar y reiniciar la app.
+(sistema `0xFF` o el usuario en primer plano), reabrir el puerto y guardar la
+configuración. Al reabrir, la app abre primero el puerto nuevo y recién después cierra
+el viejo: si el nuevo no abre, el viejo sigue sonando y aparece un aviso para guardar
+y reiniciar la app.
 
 Arriba de todo se ve el estado del puerto y lo que informa
 `sceAudioOutGetPortState`: **cuántos canales tiene la salida real** (2, 6 u 8). Abajo,
 un vúmetro por canal físico con lo que se está mandando.
+
+## Archivos de diagnóstico
+
+Van a **`/data/surround-test/`** (si la app no puede escribir ahí, a su propio
+`/download0/surround-test`; la página Puerto muestra cuál usó). Para revisar un
+problema, bajá la carpeta entera por FTP.
+
+| Archivo | Qué tiene |
+|---|---|
+| `log.txt` | Todo lo que pasó en esta ejecución, con los segundos desde el arranque en cada línea. |
+| `log.prev.txt` | El log de la ejecución anterior (se rota al arrancar). |
+| `system.txt` | Foto del arranque: carpeta de la app y de datos, VideoOut (qué paso falló y con qué código), versión de SDL, mandos, memoria directa, si se pueden listar carpetas, qué rutas existen y el estado del audio al arrancar. |
+| `status.txt` | El estado completo, reescrito cada 2 s: puerto, `GetPortState`, bloques y fallos, picos por canal, lo que suena, último error y la configuración en uso. Si la app se cuelga, queda el último. |
+| `tracks.txt` | Qué carpetas de música se probaron, con qué resultado (y el `errno` si falló) y la lista final de pistas. |
+| `crash.txt` | Solo si la app se cae: señal, dirección de la falla, registros `rip`/`rsp`/`rbp` y el último paso del arranque. Al abrir la app de nuevo pasa a `crash.prev.txt`. |
+| `config.txt` | La configuración guardada. |
+
+El informe de crash es un port a C del ejemplo `crash-report` de la plantilla, en la
+versión de ProsperoStore: el manejador de señales no reserva memoria ni usa stdio.
 
 ## Plan de prueba, en orden
 
@@ -91,47 +128,38 @@ un vúmetro por canal físico con lo que se está mandando.
 5. Música → reproducí un archivo estéreo en modo Upmix matriz, y uno de 6 canales si
    tenés.
 
-Todo queda en `/data/surround-test/log.txt` (se puede leer desde
-`http://IP-DE-LA-PS5:8080/fs/data/surround-test/log.txt`).
+## Compilar
 
-## Icono propio en el menú principal (experimental)
+Lo hace GitHub Actions en cada push (`.github/workflows/build.yml`). A mano, en Linux
+o WSL con clang-18, lld-18, ninja, python3, git, curl y wget:
 
-Por defecto la app se abre desde el tile del Homebrew Launcher. `install-icon.elf`
-instala además un tile **Surround Test** propio, con el mismo método que usa websrv
-para su tile (`install_launcher` en `src/ps5/sys.c`): escribe
-`/user/app/FAKE51001/sce_sys/param.json` e `icon0.png` y llama a
-`sceAppInstUtilAppInstallTitleDir`.
+```
+make -C app          # dist/PPSA99515/ y dist/PPSA99515.zip
+make -C app test     # prueba del motor de audio en la PC
+```
 
-El tile de websrv abre `http://127.0.0.1:8080`. El nuestro abre
-`http://127.0.0.1:8080/hbldr?path=/data/homebrew/SurroundTest/surround-test.elf&cwd=...`,
-el mismo endpoint que usa el botón del launcher. **Esto no está probado**: no encontré
-ningún homebrew que lance una app con un deeplink a `/hbldr`. Tampoco está claro que
-un tile sin ejecutable en `/system_ex/app/FAKE51001` abra su deeplink: el de websrv
-se instala igual, sin ejecutable (`install_launcher`), pero comparte el titleId
-`FAKE00000` con la app falsa que `hbldr.c` crea al lanzar homebrew. Si al abrir el tile se ve
-una página en blanco y la app no arranca, usá el Homebrew Launcher. Necesita que la app
-esté en `/data/homebrew/SurroundTest` y que websrv esté corriendo.
-
-Para instalarlo: cargá `install-icon.elf` una vez con PLDMGR o elfldr, como cualquier
-payload. Aparece una notificación con el resultado.
+La primera vez baja la plantilla, el SDK de ps5-payload-dev y los paquetes de pacbrew
+(unos 350 MB, quedan en `app/build/`).
 
 ## Qué está verificado y qué no
 
-Verificado leyendo el código fuente:
-- El lanzamiento como app y el formato de carpeta (websrv: `hbldr.c`, `localStore.js`,
-  `homebrew/Wolf4SDL/homebrew.js`).
-- La secuencia de audio que funciona en homebrew de PS5 (SDL-PS5: `SDL_ps5audio.c`).
-- El mapa de botones del mando (SDL-PS5: `SDL_ps5joystick.c`).
-- Que todas las funciones `sce*` que usamos existen en los stubs del SDK.
-- Que en PS5 SDL no renombra `main`: la app oculta el splash y sale con
-  `sceSystemServiceLoadExec("exit", 0)` ella misma, como `SDL_ps5_main.c`.
+Verificado leyendo el código fuente de proyectos que funcionan en consola:
+- El formato de la carpeta y la instalación con ShadowMount+ (ShadowMount+, README y
+  `src/sm_fakelib.c`; ProsperoStore y OliSe Player, README).
+- La pantalla por VideoOut (plantilla: `src/demo_renderer.cpp`; OliSe:
+  `src/display_native.cpp`).
+- SDL2 para el mando en una app nativa, y los shims de libiconv (OliSe: `src/main.cpp`,
+  `src/compat_native.c`, `Makefile`).
+- El mapa de botones del mando (SDL-PS5: `SDL_ps5joystick.c`; OliSe: `src/app.h`).
+- Que todos los fuentes compilan con los flags de la plantilla (`-std=c11 -Wall
+  -Wextra`, target `x86_64-sie-ps5`, SDK v0.50) sin warnings, y que cada función `sce*`
+  que usa la app existe en los stubs del SDK.
 
 No verificado (sale de emuladores o es inferencia):
 - **Que el puerto de 8 canales suene.** Ningún homebrew público abre 8 canales en PS5.
 - El orden de canales de `S16 8CH` y `S16 8CH STD`: sale de shadPS4 y fpPS4, no de
   hardware. Por eso la prueba de parlantes trabaja con índices físicos.
 - La estructura de `sceAudioOutGetPortState` (shadPS4 / fpPS4).
-- El tile propio (ver arriba).
 
 ## Prueba en la PC
 
@@ -145,30 +173,28 @@ stubs de las funciones `sce*` y verifica, sin consola:
 - la salida float;
 - que una lista de archivos vacíos no queda en bucle.
 
-Corre en el CI antes de compilar para la consola. A mano:
-
-```
-python tests/make_wavs.py /tmp/wavs
-cc -O2 $(sdl2-config --cflags) -o host_test tests/host_test.c src/audio.c src/decode.c -lm -lpthread
-./host_test /tmp/wavs
-```
-
 ## Referencias
 
-- ps5-payload-dev/websrv: `src/ps5/hbldr.c`, `src/ps5/sys.c`, `src/websrv.c`,
-  `assets/localStore.js`, `assets/apiClient.js`, `homebrew/Wolf4SDL/`,
-  `.github/workflows/wolf4sdl.yml`
+- BlackBearRevived/ps5-native-app-boilerplate (commit `1b8dc01`): `tools/build.sh`,
+  `src/demo_renderer.cpp`, `src/frame_submission.hpp`, `docs/RECIPES.md`,
+  `docs/PLATFORM_NOTES.md`, `docs/TROUBLESHOOTING.md`
+- Marice/OliSePlayer: `src/main.cpp`, `src/display_native.cpp`, `src/compat_native.c`,
+  `src/appdir.cpp`, `src/library.cpp`, `Makefile`
+- darkxex/ProsperoStore: `README.md` (instalación, CE-107750-0), `sce_sys/param.json`
+- drakmor/ShadowMountPlus: `README.md`, `src/sm_fakelib.c`
 - ps5-payload-dev/SDL (rama `release-2.30.x-ps5`): `src/audio/ps5/SDL_ps5audio.{c,h}`,
-  `src/joystick/ps5/SDL_ps5joystick.c`, `src/main/ps5/SDL_ps5_main.c`,
-  `src/video/ps5/SDL_ps5video.c`
-- ps5-payload-dev/sdk: `sce_stubs/`, `samples/install_app/`, `samples/notify/`
+  `src/joystick/ps5/SDL_ps5joystick.c`
+- ps5-payload-dev/sdk v0.50: `target/lib/*.so` (stubs)
 - shadPS4: `src/core/libraries/audio/audioout.{h,cpp}`, `audioout_error.h`
 - fpPS4: `src/audio/ps4_libsceaudioout.pas`
-- OpenOrbis-PS4-Toolchain: `samples/audio-wav/`
-- Rufidj/Nativehbl: `main.c` (SDL2 por software en PS5)
 
-## Licencias de terceros
+## Licencias
 
+- `src/video.c` adapta código de ps5-native-app-boilerplate, `src/diag.c` porta el
+  ejemplo crash-report de su versión en ProsperoStore y `src/compat_native.c` copia
+  código de OliSe Player, todos GPL-3.0-or-later. La plantilla además aporta el
+  arranque y `libc.prx` del `eboot.bin`. Por eso la app compilada queda bajo
+  GPL-3.0-or-later.
 - `third_party/dr_wav.h`, `dr_mp3.h`, `dr_flac.h` (mackron/dr_libs): dominio público
   o MIT-0, a elección.
 - `third_party/font8x8_basic.h`, `font8x8_ext_latin.h` (dhepper/font8x8): dominio

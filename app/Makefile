@@ -1,56 +1,22 @@
-# Surround Test - app homebrew para PS5 (se lanza desde websrv)
+# Surround Test - app nativa de PS5 (se instala con ShadowMount+)
 #
-# Requiere el SDK de ps5-payload-dev con los paquetes de pacbrew (SDL2):
-#   wget https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
-#   sudo tar xf ps5-payload-dev.tar.gz -C /
-#   export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-# (asi instala el toolchain el workflow de Wolf4SDL en ps5-payload-dev/websrv)
+#   make        -> dist/PPSA99515/ (y su zip): copiar esa carpeta a /data/homebrew/
+#   make test   -> prueba del motor de audio en la PC (necesita gcc y SDL2 de desarrollo)
+#   make clean
 #
-#   make            -> surround-test.elf
-#   make package    -> dist/SurroundTest/ lista para copiar a /data/homebrew/
+# El build usa la plantilla ps5-native-app-boilerplate (ver tools/build_native.sh)
+# y necesita Linux o WSL con clang-18, lld-18, ninja, python3, git, curl y wget.
 
-ifdef PS5_PAYLOAD_SDK
-    include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
-else
-    $(error PS5_PAYLOAD_SDK no esta definido)
-endif
+all:
+	bash tools/build_native.sh
 
-ELF := surround-test.elf
-
-SDL_CONFIG ?= $(PS5_PAYLOAD_SDK)/bin/prospero-sdl2-config
-SDL_CFLAGS := $(shell $(SDL_CONFIG) --cflags)
-SDL_LIBS   := $(shell $(SDL_CONFIG) --static-libs)
-
-CFLAGS  := -Wall -Wextra -Wno-unused-parameter -O2 -g $(SDL_CFLAGS)
-# Stubs de sce_stubs/ del SDK. SDL tambien los usa, pero los nombramos para
-# no depender de lo que liste sdl2-config.
-LDADD   := $(SDL_LIBS) -lSceAudioOut -lSceUserService -lSceSystemService \
-           -lScePad -lSceVideoOut
-
-SRCS := src/main.c src/audio.c src/decode.c
-OBJS := $(SRCS:.c=.o)
-
-all: $(ELF)
-
-$(ELF): $(OBJS)
-	$(CC) -o $@ $(OBJS) $(LDADD)
-
-src/%.o: src/%.c src/audio.h src/decode.h
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-package: $(ELF)
-	rm -rf dist/SurroundTest
-	mkdir -p dist/SurroundTest/sce_sys dist/SurroundTest/music
-	cp $(ELF) dist/SurroundTest/
-	cp homebrew/SurroundTest/homebrew.js dist/SurroundTest/
-	cp homebrew/SurroundTest/sce_sys/icon0.png dist/SurroundTest/sce_sys/
-	cp README.md dist/SurroundTest/LEEME.md
+test:
+	python3 tests/make_wavs.py build/wavs
+	gcc -O2 -Wall -Wextra -Wno-unused-parameter $$(sdl2-config --cflags) \
+	    -o build/host_test tests/host_test.c src/audio.c src/decode.c -lm -lpthread
+	build/host_test build/wavs
 
 clean:
-	rm -rf $(OBJS) $(ELF) dist
+	rm -rf build dist
 
-print-sdl:
-	@echo "cflags: $(SDL_CFLAGS)"
-	@echo "libs:   $(SDL_LIBS)"
-
-.PHONY: all clean package print-sdl
+.PHONY: all test clean

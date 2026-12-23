@@ -45,5 +45,9 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Comparar el orden de S16 8CH contra S16 8CH STD y guardar el mapa correcto
 - [ ] Reproducir un FLAC o WAV de 6 canales para verificar surround discreto real
 - [ ] Probar install-icon.elf (tile propio, experimental) y anotar si el icono lanza la app
+- [ ] Bajar el artefacto SurroundTest-PPSA99515 de GitHub Actions y descomprimir PPSA99515.zip
+- [ ] Copiar la carpeta PPSA99515 a /data/homebrew y abrir Surround Test desde el menu (ShadowMount+)
+- [ ] Si da CE-107750-0, poner la carpeta PPSA99515 en permisos 777 por FTP
+- [ ] Copiar musica a /data/homebrew/PPSA99515/music (o listarla en music/index.txt)
 
 ## Completadas

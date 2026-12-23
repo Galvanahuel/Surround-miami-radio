@@ -1,7 +1,7 @@
-"""Genera app/homebrew/SurroundTest/sce_sys/icon0.png (512x512, RGBA).
+"""Genera app/sce_sys/icon0.png (512x512, RGBA).
 
-Los homebrew de websrv usan icon0.png de tamanos variados (256 a 640 px); el
-sample install_app del SDK usa 512x512, que es lo que se genera aca.
+La plantilla ps5-native-app-boilerplate exige un PNG de 512x512
+(tools/validate-assets.sh).
 Uso: python tools/make_icon.py   (requiere Pillow)
 """
 import math
@@ -10,7 +10,7 @@ import os
 from PIL import Image, ImageDraw, ImageFont
 
 S = 512
-OUT = os.path.join(os.path.dirname(__file__), "..", "homebrew", "SurroundTest", "sce_sys", "icon0.png")
+OUT = os.path.join(os.path.dirname(__file__), "..", "sce_sys", "icon0.png")
 
 img = Image.new("RGBA", (S, S), (16, 20, 24, 255))
 d = ImageDraw.Draw(img)

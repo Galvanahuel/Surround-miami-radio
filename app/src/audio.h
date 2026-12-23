@@ -116,6 +116,6 @@ const char *au_mix_name(int m);
 const char *au_signal_name(int s);
 const char *au_user_name(int u);
 
-/* Log a pantalla (stdout: websrv lo muestra) y a /data/surround-test/log.txt */
+/* Log a stdout y al archivo abierto con lg_open (0 si lo pudo abrir). */
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void lg_open(const char *path);
+int  lg_open(const char *path);

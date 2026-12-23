@@ -1,0 +1,12 @@
+Música para Surround Test
+=========================
+
+Poné acá archivos WAV, MP3 o FLAC y tocá Cuadrado en la página Música.
+Un FLAC o WAV de 6 u 8 canales se reproduce con sus canales originales.
+
+Si la app no los encuentra, es porque la consola no la deja listar esta
+carpeta. En ese caso escribí los nombres de los archivos en index.txt
+(en esta misma carpeta), uno por línea, por ejemplo:
+
+    prueba 5.1.flac
+    cancion.mp3

@@ -14,9 +14,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
-#include <SDL_stdinc.h>   /* SDL_sinf: el SDK no trae libm separada */
+#include <SDL2/SDL_stdinc.h>   /* SDL_sinf: el SDK no trae libm separada */
 
 #include "audio.h"
 #include "decode.h"
@@ -56,15 +57,30 @@ typedef struct {
 static pthread_mutex_t g_log_mx = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_log;
 
-void lg_open(const char *path) {
+int lg_open(const char *path) {
     pthread_mutex_lock(&g_log_mx);
     if (!g_log) g_log = fopen(path, "a");
+    int ok = g_log != NULL;
     pthread_mutex_unlock(&g_log_mx);
+    return ok ? 0 : -1;
+}
+
+/* Segundos desde el primer mensaje: cada linea del log lleva su hora. */
+static double lg_clock(void) {
+    static struct timespec t0;
+    static int started;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (!started) { t0 = t; started = 1; }
+    return (double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) / 1e9;
 }
 
 void lg(const char *fmt, ...) {
     va_list ap;
     pthread_mutex_lock(&g_log_mx);
+    double now = lg_clock();
+    printf("[%8.3f] ", now);
+    if (g_log) fprintf(g_log, "[%8.3f] ", now);
     va_start(ap, fmt);
     vprintf(fmt, ap);
     va_end(ap);

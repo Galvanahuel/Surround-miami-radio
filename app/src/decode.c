@@ -10,6 +10,12 @@
  * intrinsics del compilador del SDK. */
 #define DR_MP3_NO_SIMD
 #define DR_FLAC_NO_SIMD
+/* assert() de la libc del SDK llama a __assert, que la libc del sistema no
+ * exporta (exporta _Assert): en una app nativa no enlazaria. dr_libs deja
+ * reemplazar su macro; los asserts quedan desactivados, como con NDEBUG. */
+#define DRWAV_ASSERT(expression)  ((void)0)
+#define DRMP3_ASSERT(expression)  ((void)0)
+#define DRFLAC_ASSERT(expression) ((void)0)
 
 #define DR_WAV_IMPLEMENTATION
 #include "../third_party/dr_wav.h"
