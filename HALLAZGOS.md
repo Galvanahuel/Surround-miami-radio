@@ -412,3 +412,18 @@ código y la documentación de proyectos que funcionan en consola:
 - ShadowMount+ instala bien desde la raíz del pendrive. La mudanza a `/data/homebrew` con
   el explorador pasó por la API de ShadowMount+ ("async game source move"): falló una vez
   con *File exists* y, al completarse, la copia en `/data/homebrew` no se volvió a registrar.
+
+## La 0.3 funciona en consola (23/12/2026)
+
+- Arranca, suena por todos los parlantes y reproduce música. `GetPortState`: salida
+  primaria con **6 canales** (5.1) con un puerto Float 8 canales.
+- Listar carpetas da `EPERM` en `/app0`, `/data`, `/download0` y `/mnt/usb0`, y etaHEN no
+  respondió al pedido de jailbreak en 2 s. La 0.4 agrega el cliente de elevación de la
+  plantilla (`lapy.elf` por el puerto 9021), igual que OliSe Player.
+- `shadows.mp3` empieza con `....ftypisom`: es un MP4/AAC con la extensión cambiada, no un
+  MP3 roto. La 0.4 detecta el formato por el contenido.
+- El tono de 60 Hz no sonaba en los traseros: la app no distingue canales al generarlo;
+  es el manejo de graves del receiver con parlantes "small".
+- Altavoz del mando: puerto `PADSPK` = 4, S16 mono = 0 y `sceAudioOutOutputs` con
+  `{s32 handle; void *ptr}` (shadPS4 `audioout.h`). Con el usuario sistema daba
+  `0x80260011` en el payload; la 0.4 lo abre con el usuario en primer plano.

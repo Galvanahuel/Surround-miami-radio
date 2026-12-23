@@ -1,5 +1,6 @@
 /* Surround Test - decodificacion y resampleo. Ver decode.h. */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,7 @@
 #include "decode.h"
 #include "audio.h"
 
-enum { K_WAV, K_MP3, K_FLAC };
+enum { K_WAV = 1, K_MP3, K_FLAC };   /* 0 = "no reconocido" en sniff() */
 
 #define CHUNK 1024u     /* frames decodificados por lectura */
 
@@ -83,12 +84,50 @@ static int fetch(dec_t *d, float *f) {
     return 1;
 }
 
+/* Formato segun el contenido, no la extension: un archivo puede llegar con
+ * la extension cambiada (en la 0.3, "shadows.mp3" era un MP4/AAC: empieza
+ * con "....ftypisom"). Las firmas son las de cada formato: RIFF/RF64 (WAV),
+ * fLaC (FLAC), ID3 o sincronismo 0xFFE (MP3), ftyp en el byte 4 (MP4/M4A),
+ * OggS (Ogg). Devuelve K_* o -1 si es un formato conocido pero no soportado
+ * (con el mensaje en err), o 0 si no se reconoce. */
+static int sniff(const char *path, char *err, int errlen) {
+    unsigned char h[12] = { 0 };
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(err, errlen, "no se puede abrir (errno %d)", errno); return -1; }
+    size_t got = fread(h, 1, sizeof h, f);
+    fclose(f);
+    if (got < 4) { snprintf(err, errlen, "archivo vacio o muy corto"); return -1; }
+    if (!memcmp(h, "RIFF", 4) || !memcmp(h, "RF64", 4) || !memcmp(h, "riff", 4)) return K_WAV;
+    if (!memcmp(h, "fLaC", 4)) return K_FLAC;
+    if (!memcmp(h, "ID3", 3) || (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0)) return K_MP3;
+    if (got >= 8 && !memcmp(h + 4, "ftyp", 4)) {
+        snprintf(err, errlen, "es un M4A/MP4 (AAC), no un MP3/WAV/FLAC: convertilo a MP3 o FLAC");
+        return -1;
+    }
+    if (!memcmp(h, "OggS", 4)) {
+        snprintf(err, errlen, "es un OGG/Opus, no soportado: convertilo a MP3 o FLAC");
+        return -1;
+    }
+    return 0;
+}
+
+static int kind_by_ext(const char *path) {
+    size_t n = strlen(path);
+    if (n >= 4 && !strcasecmp(path + n - 4, ".wav"))  return K_WAV;
+    if (n >= 4 && !strcasecmp(path + n - 4, ".mp3"))  return K_MP3;
+    if (n >= 5 && !strcasecmp(path + n - 5, ".flac")) return K_FLAC;
+    return 0;
+}
+
 dec_t *dec_open(const char *path, char *err, int errlen) {
+    int kind = sniff(path, err, errlen);
+    if (kind < 0) return NULL;
+    if (kind == 0) kind = kind_by_ext(path);    /* MP3 sin ID3 que no empieza en un frame */
+
     dec_t *d = calloc(1, sizeof *d);
     if (!d) { snprintf(err, errlen, "sin memoria"); return NULL; }
 
-    size_t n = strlen(path);
-    if (n >= 4 && !strcasecmp(path + n - 4, ".wav")) {
+    if (kind == K_WAV) {
         d->kind = K_WAV;
         d->wav = malloc(sizeof *d->wav);
         if (!d->wav || !drwav_init_file(d->wav, path, NULL)) {
@@ -99,7 +138,7 @@ dec_t *dec_open(const char *path, char *err, int errlen) {
         d->ch = d->wav->channels;
         d->rate = d->wav->sampleRate;
         d->total = d->wav->totalPCMFrameCount;
-    } else if (n >= 4 && !strcasecmp(path + n - 4, ".mp3")) {
+    } else if (kind == K_MP3) {
         d->kind = K_MP3;
         d->mp3 = malloc(sizeof *d->mp3);
         if (!d->mp3 || !drmp3_init_file(d->mp3, path, NULL)) {
@@ -110,7 +149,7 @@ dec_t *dec_open(const char *path, char *err, int errlen) {
         d->ch = (int)d->mp3->channels;
         d->rate = d->mp3->sampleRate;
         d->total = 0;   /* drmp3_get_pcm_frame_count decodifica todo: no vale la pena */
-    } else if (n >= 5 && !strcasecmp(path + n - 5, ".flac")) {
+    } else if (kind == K_FLAC) {
         d->kind = K_FLAC;
         d->flac = drflac_open_file(path, NULL);
         if (!d->flac) { snprintf(err, errlen, "FLAC no valido"); goto fail; }
@@ -118,7 +157,7 @@ dec_t *dec_open(const char *path, char *err, int errlen) {
         d->rate = d->flac->sampleRate;
         d->total = d->flac->totalPCMFrameCount;
     } else {
-        snprintf(err, errlen, "extension no soportada");
+        snprintf(err, errlen, "formato no reconocido (se aceptan WAV, MP3 y FLAC)");
         goto fail;
     }
 

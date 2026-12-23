@@ -33,7 +33,13 @@ int au_fmt_is_std(int fmt);     /* orden STD: pares 4-5 y 6-7 intercambiados */
 enum { LG_FL, LG_FR, LG_C, LG_LFE, LG_SL, LG_SR, LG_BL, LG_BR };
 
 enum { MIX_ORIGINAL, MIX_MATRIX, MIX_ALL, MIX_COUNT };
-enum { SIG_TONE_440, SIG_TONE_60, SIG_PINK, SIG_COUNT };
+/* SIG_TONE_120 va al final para que un config.txt viejo siga valiendo lo mismo. */
+enum { SIG_TONE_440, SIG_TONE_60, SIG_PINK, SIG_TONE_120, SIG_COUNT };
+/* Que recibe el altavoz del mando (puerto PADSPK, mono) con la musica. */
+enum { PAD_OFF, PAD_MIX, PAD_CENTER, PAD_SURROUND, PAD_COUNT };
+
+/* Indice de la prueba de parlantes para el altavoz del mando (despues de los 8). */
+#define AU_PAD     AU_NCH
 enum { USER_SYSTEM, USER_FOREGROUND, USER_COUNT };
 
 typedef struct {
@@ -47,7 +53,10 @@ typedef struct {
     int   mix_mode;         /* MIX_* */
     int   rear_ms;          /* retardo de los traseros en el upmix, 0..40 */
 
-    int   tone_phys;        /* -1 = sin senal de prueba; 0..7 = indice fisico */
+    int   pad_mode;         /* PAD_* */
+    float pad_gain;         /* 0..2 */
+
+    int   tone_phys;        /* -1 = sin senal de prueba; 0..7 = indice fisico; AU_PAD = mando */
     int   tone_auto;        /* 1 = recorre los canales fisicos solo */
     int   signal;           /* SIG_* */
 } au_cfg_t;
@@ -76,6 +85,14 @@ typedef struct {
     int      last_out_rc;
 
     float    peak[AU_NCH];  /* pico por canal FISICO del ultimo bloque */
+
+    /* altavoz del mando (PADSPK) */
+    int      pad_rc;        /* handle (>0), error de sceAudioOutOpen, o 0 si no se intento */
+    int      pad_port;      /* -1 = cerrado */
+    int      pad_vol_rc;
+    uint32_t pad_user;
+    float    pad_peak;
+    unsigned long pad_err;  /* fallos de sceAudioOutOutputs */
     int      tone_now;      /* canal fisico que esta sonando en la prueba, -1 */
 
     /* archivo */
@@ -115,6 +132,7 @@ const char *au_fmt_name(int fmt);
 const char *au_mix_name(int m);
 const char *au_signal_name(int s);
 const char *au_user_name(int u);
+const char *au_pad_name(int m);
 
 /* Log solo al archivo abierto con lg_open (0 si lo pudo abrir); nunca a stdout. */
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

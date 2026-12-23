@@ -32,11 +32,12 @@
 #include "decode.h"
 #include "diag.h"
 #include "video.h"
+#include "elevation/elevate_c.h"
 
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.3"
+#define APP_VERSION "0.4"
 /* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
 #define TITLE_ID    "PPSA99515"
 
@@ -249,6 +250,8 @@ static void pick_data_dir(void) {
  * "jailbreak a pedido": escribir el pid en /download0/etahen_jailbreak y
  * esperar a que /data se pueda listar (src/main.cpp, rama OLISE_GL). */
 static int g_can_list;
+static int g_elev_status = -1;      /* -1 = no hizo falta; 0 = ok; si no, elevation::Status */
+static char g_elev_how[16] = "-";
 
 static void request_listing(void) {
     DIR *d = opendir("/data");
@@ -263,6 +266,21 @@ static void request_listing(void) {
         if (d) { closedir(d); g_can_list = 1; }
     }
     lg("pedido a etaHEN para listar carpetas: %s", g_can_list ? "concedido" : "sin respuesta en 2 s");
+    if (g_can_list) return;
+
+    /* Respaldo, como OliSe Player (src/main.cpp): el cliente de elevacion de
+     * la plantilla le pasa lapy.elf al elfldr local (puerto 9021). */
+    char helper[128];
+    snprintf(helper, sizeof helper, "%s/lapy.elf", g_app_dir);
+    const char *how = "none";
+    diag_step("elevacion (lapy.elf)");
+    int st = surround_elevate(helper, &how);
+    d = opendir("/data");
+    if (d) { closedir(d); g_can_list = 1; }
+    g_elev_status = st;
+    snprintf(g_elev_how, sizeof g_elev_how, "%s", how);
+    lg("elevacion de la plantilla (%s): estado %d via %s -> listar %s", helper, st, how,
+       g_can_list ? "SI" : "no");
 }
 
 /* -------------------------------------------------------- config */
@@ -307,6 +325,8 @@ static void cfg_sanitize(au_cfg_t *c) {
     c->mix_mode = clampi(c->mix_mode, 0, MIX_COUNT - 1);
     c->rear_ms  = clampi(c->rear_ms, 0, 40);
     c->signal   = clampi(c->signal, 0, SIG_COUNT - 1);
+    c->pad_mode = clampi(c->pad_mode, 0, PAD_COUNT - 1);
+    c->pad_gain = clampf(c->pad_gain, 0.0f, 2.0f);
     c->tone_phys = -1;      /* nunca arrancar haciendo ruido */
     c->tone_auto = 0;
 }
@@ -332,6 +352,8 @@ static void cfg_load(void) {
             else if (!strcmp(k, "mix"))     C.mix_mode = atoi(v);
             else if (!strcmp(k, "rear_ms")) C.rear_ms = atoi(v);
             else if (!strcmp(k, "signal"))  C.signal = atoi(v);
+            else if (!strcmp(k, "pad"))     C.pad_mode = atoi(v);
+            else if (!strcmp(k, "pad_gain")) C.pad_gain = (float)atof(v);
         }
         fclose(f);
         lg("config leida de %s", g_cfg_path);
@@ -351,6 +373,7 @@ static int cfg_save(void) {
     fprintf(f, "gain=");   for (int i = 0; i < AU_NCH; i++) fprintf(f, "%.2f%s", (double)C.gain[i], i < AU_NCH - 1 ? "," : "\n");
     fprintf(f, "mute=");   for (int i = 0; i < AU_NCH; i++) fprintf(f, "%d%s", C.mute[i], i < AU_NCH - 1 ? "," : "\n");
     fprintf(f, "master=%.2f\nmix=%d\nrear_ms=%d\nsignal=%d\n", (double)C.master, C.mix_mode, C.rear_ms, C.signal);
+    fprintf(f, "pad=%d\npad_gain=%.2f\n", C.pad_mode, (double)C.pad_gain);
     fclose(f);
     lg("config guardada en %s", g_cfg_path);
     return 0;
@@ -477,14 +500,14 @@ static void toast(const char *msg) {
 }
 
 /* filas de la pagina Mezcla */
-enum { MX_MODE, MX_MASTER, MX_REAR, MX_GAIN0, MX_MAP0 = MX_GAIN0 + AU_NCH,
-       MX_RESETMAP = MX_MAP0 + AU_NCH, MX_ROWS };
+enum { MX_MODE, MX_MASTER, MX_REAR, MX_GAIN0, MX_PAD = MX_GAIN0 + AU_NCH, MX_PADGAIN,
+       MX_MAP0, MX_RESETMAP = MX_MAP0 + AU_NCH, MX_ROWS };
 /* filas de la pagina Puerto */
 enum { PT_FMT, PT_USER, PT_APPLY, PT_SAVE, PT_ROWS };
 
 static int page_rows(int pg) {
     switch (pg) {
-        case PG_SPK:   return AU_NCH;
+        case PG_SPK:   return AU_NCH + 1;      /* + el altavoz del mando */
         case PG_MUSIC: return g_ntracks;
         case PG_MIX:   return MX_ROWS;
         case PG_PORT:  return PT_ROWS;
@@ -514,7 +537,8 @@ static void on_button(int b) {
     if (g_page == PG_SPK) {
         if (b == B_CROSS) {
             C.tone_auto = 0;
-            C.tone_phys = C.tone_phys == *sel ? -1 : *sel;
+            int target = *sel == AU_NCH ? AU_PAD : *sel;
+            C.tone_phys = C.tone_phys == target ? -1 : target;
         } else if (b == B_SQUARE) {
             C.tone_auto = !C.tone_auto;
             C.tone_phys = -1;
@@ -542,6 +566,10 @@ static void on_button(int b) {
             int k = r - MX_GAIN0;
             if (d) C.gain[k] = clampf(C.gain[k] + 0.05f * d, 0.0f, 2.0f);
             if (b == B_CROSS) C.mute[k] = !C.mute[k];
+        } else if (r == MX_PAD && d) {
+            C.pad_mode = (C.pad_mode + PAD_COUNT + d) % PAD_COUNT;
+        } else if (r == MX_PADGAIN && d) {
+            C.pad_gain = clampf(C.pad_gain + 0.05f * d, 0.0f, 2.0f);
         } else if (r >= MX_MAP0 && r < MX_MAP0 + AU_NCH && d) {
             int *m = active_map_rw();
             int k = r - MX_MAP0;
@@ -698,6 +726,20 @@ static void draw_page_spk(const au_status_t *st) {
         textf(56 + 26 * 24, y + 4, SMALL, C_DIM, "música: %.50s", recv);
         if (st->tone_now == k) text(SCR_W - 260, y, BODY, C_YELLOW, "SONANDO");
     }
+    {   /* el altavoz del mando, como un parlante mas */
+        int sel = g_sel[PG_SPK] == AU_NCH;
+        row_bg(AU_NCH, y, sel);
+        textf(56, y, BODY, sel ? C_ACCENT : C_TEXT, "%s M", sel ? ">" : " ");
+        text(56 + 5 * 24, y, BODY, C_TEXT, "Altavoz del mando");
+        char info[120];
+        if (st->pad_port >= 0) snprintf(info, sizeof info, "abierto · música: %s", au_pad_name(C.pad_mode));
+        else if (st->pad_rc == 0) snprintf(info, sizeof info, "se abre al usarlo (X o página Mezcla)");
+        else if (st->pad_rc == -1) snprintf(info, sizeof info, "sin usuario en primer plano");
+        else snprintf(info, sizeof info, "no abrió (%#x)", (unsigned)st->pad_rc);
+        textf(56 + 26 * 24, y + 4, SMALL, st->pad_port >= 0 ? C_DIM : C_YELLOW, "%.60s", info);
+        if (st->tone_now == AU_PAD) text(SCR_W - 260, y, BODY, C_YELLOW, "SONANDO");
+        y += LINE + 8;
+    }
     if (nch == 2)
         text(40, y + 6, SMALL, C_YELLOW, "El puerto está en estéreo: solo existen 0 y 1. Cambialo en la página Puerto.");
 }
@@ -717,10 +759,12 @@ static void draw_page_music(const au_status_t *st) {
     if (!g_ntracks) {
         int y = LIST_Y + 40;
         text(56, y, BODY, C_TEXT, "No encontré archivos de música (WAV, MP3 o FLAC)."); y += LINE * 2;
-        text(56, y, SMALL, C_DIM, "Ponelos en la carpeta music/ de la app y tocá cuadrado:"); y += LINE;
-        textf(76, y, SMALL, C_TEXT, "/data/homebrew/%s/music/", TITLE_ID); y += LINE;
-        text(56, y, SMALL, C_DIM, "Si la consola no deja listar la carpeta, escribí los nombres de los archivos,"); y += LINE;
-        text(56, y, SMALL, C_DIM, "uno por línea, en music/index.txt."); y += LINE;
+        text(56, y, SMALL, C_DIM, "Ponelos en la carpeta music/ de la app (en el pendrive) y tocá cuadrado:"); y += LINE;
+        textf(76, y, SMALL, C_TEXT, "%s/music/", TITLE_ID); y += LINE;
+        if (!g_can_list) {
+            text(56, y, SMALL, C_YELLOW, "La consola no dejó listar carpetas (etaHEN y lapy.elf no respondieron)."); y += LINE;
+            text(56, y, SMALL, C_DIM, "Mientras tanto: los nombres de los archivos, uno por línea, en music/index.txt."); y += LINE;
+        }
         if (g_can_list) { textf(56, y, SMALL, C_DIM, "También sirven %s/music y el USB: /surround, /music o /musica", g_data_dir); y += LINE; }
         y += LINE;
         text(56, y, SMALL, C_DIM, "Un FLAC o WAV de 6 u 8 canales se reproduce con sus canales originales.");
@@ -756,6 +800,10 @@ static void draw_page_mix(const au_status_t *st) {
             int k = r - MX_GAIN0;
             snprintf(b, sizeof b, "Ganancia %-16s %3d%% %s", au_logical_name(k),
                      (int)(C.gain[k] * 100 + 0.5f), C.mute[k] ? " [SILENCIADO]" : "");
+        } else if (r == MX_PAD) {
+            snprintf(b, sizeof b, "Altavoz del mando:  < %s >", au_pad_name(C.pad_mode));
+        } else if (r == MX_PADGAIN) {
+            snprintf(b, sizeof b, "Volumen del altavoz del mando:  %d%%", (int)(C.pad_gain * 100 + 0.5f));
         } else if (r >= MX_MAP0 && r < MX_MAP0 + AU_NCH) {
             int k = r - MX_MAP0;
             if (map[k] < 0) snprintf(b, sizeof b, "Mapa %-16s -> apagado", au_logical_name(k));
@@ -855,6 +903,7 @@ static void write_status(void) {
               k_pg_name[g_page], g_frames, g_frame_fail, g_vstep, (unsigned)g_vrc);
     sb_printf(&sb, "  mandos %d, ultimo boton %d, pistas %d, listar carpetas %s\n",
               g_joysticks, g_last_button, g_ntracks, g_can_list ? "si" : "no");
+    sb_printf(&sb, "  elevacion (lapy.elf): estado %d via %s\n", g_elev_status, g_elev_how);
     sb_printf(&sb, "\n[puerto]\n  sceAudioOutInit %#x, sceUserServiceGetForegroundUser %#x (usuario %#x)\n",
               (unsigned)st.init_rc, (unsigned)st.user_rc, (unsigned)st.fg_user);
     sb_printf(&sb, "  ultimo sceAudioOutOpen %#x, SetVolume %#x, aperturas %d\n",
@@ -870,7 +919,11 @@ static void write_status(void) {
               st.blocks, st.out_err, (unsigned)st.last_out_rc);
     sb_printf(&sb, "  picos por indice fisico:");
     for (int k = 0; k < AU_NCH; k++) sb_printf(&sb, " %d=%.3f", k, (double)st.peak[k]);
-    sb_printf(&sb, "\n  tono sonando en el indice %d\n", st.tone_now);
+    sb_printf(&sb, "\n  tono sonando en el indice %d (%d = altavoz del mando)\n", st.tone_now, AU_PAD);
+    sb_printf(&sb, "\n[altavoz del mando]\n  sceAudioOutOpen(PADSPK) %#x, puerto %#x, usuario %#x, SetVolume %#x\n",
+              (unsigned)st.pad_rc, (unsigned)st.pad_port, (unsigned)st.pad_user, (unsigned)st.pad_vol_rc);
+    sb_printf(&sb, "  modo %s, volumen %.2f, pico %.3f, fallos de sceAudioOutOutputs %lu\n",
+              au_pad_name(C.pad_mode), (double)C.pad_gain, (double)st.pad_peak, st.pad_err);
     sb_printf(&sb, "\n[musica]\n  %s pista %d: %s\n  %s  %.1f / %.1f s\n",
               st.playing ? "sonando" : "parada", st.track, st.src, st.info, st.pos_s, st.len_s);
     sb_printf(&sb, "  ultimo error: %s\n", st.err[0] ? st.err : "(ninguno)");
@@ -964,7 +1017,8 @@ int main(int argc, char *argv[]) {
         sb_printf(&g_sys, "  VideoOut: paso %d (%s), rc %#x\n", vstep, k_vsteps[vstep], (unsigned)vrc);
         sb_printf(&g_sys, "  SDL %d.%d.%d: %s\n", sv.major, sv.minor, sv.patch, sdl_err[0] ? sdl_err : "ok");
         sb_printf(&g_sys, "  mandos: %d\n", g_joysticks);
-        sb_printf(&g_sys, "  listar carpetas (etaHEN): %s\n", g_can_list ? "si" : "no");
+        sb_printf(&g_sys, "  listar carpetas: %s (etaHEN; si no, lapy.elf: estado %d via %s)\n",
+                  g_can_list ? "si" : "no", g_elev_status, g_elev_how);
         sb_printf(&g_sys, "\n[rutas]\n");
         static const char *paths[] = {
             "/app0", "/app0/music", "/app0/music/index.txt", "/data", "/data/homebrew",

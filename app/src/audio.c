@@ -31,11 +31,17 @@ int32_t sceAudioOutOutput(int32_t handle, const void *p);
 int32_t sceAudioOutClose(int32_t handle);
 int32_t sceAudioOutSetVolume(int32_t handle, int32_t flag, int32_t *vol);
 int32_t sceAudioOutGetPortState(int32_t handle, void *state);
+/* Varios puertos en una sola llamada, sincronizados (shadPS4 audioout.h:
+ * OrbisAudioOutOutputParam { s32 handle; void *ptr; }). */
+typedef struct { int32_t handle; const void *ptr; } ao_output_param_t;
+int32_t sceAudioOutOutputs(ao_output_param_t *param, uint32_t num);
 
 int sceUserServiceGetForegroundUser(uint32_t *user_id);
 
 #define USER_ID_SYSTEM      0xFF        /* SCE_USER_SERVICE_USER_ID_SYSTEM */
 #define PORT_TYPE_MAIN      0
+#define PORT_TYPE_PADSPK    4           /* shadPS4 OrbisAudioOutPort::PadSpk */
+#define FMT_S16_MONO        0           /* shadPS4 OrbisAudioOutParamFormat::S16Mono */
 #define VOL_0DB             32768       /* SCE_AUDIO_VOLUME_0DB: mas alto = INVALID_VOLUME */
 #define AO_ERR_ALREADY_INIT ((int32_t)0x8026000E)
 
@@ -165,6 +171,17 @@ const char *au_signal_name(int s) {
         case SIG_TONE_440: return "Tono 440 Hz";
         case SIG_TONE_60:  return "Tono 60 Hz (para el subwoofer)";
         case SIG_PINK:     return "Ruido rosa";
+        case SIG_TONE_120: return "Tono 120 Hz (graves para parlantes chicos)";
+    }
+    return "?";
+}
+
+const char *au_pad_name(int m) {
+    switch (m) {
+        case PAD_OFF:      return "Apagado";
+        case PAD_MIX:      return "Mezcla mono (toda la música)";
+        case PAD_CENTER:   return "Canal central";
+        case PAD_SURROUND: return "Surround (izq + der)";
     }
     return "?";
 }
@@ -196,6 +213,8 @@ void au_default_cfg(au_cfg_t *c) {
     c->tone_phys = -1;
     c->tone_auto = 0;
     c->signal = SIG_TONE_440;
+    c->pad_mode = PAD_OFF;
+    c->pad_gain = 1.0f;
 }
 
 const int *au_map_for(const au_cfg_t *c, int fmt) {
@@ -344,6 +363,45 @@ static void port_poll_state(void) {
     pthread_mutex_unlock(&g_mx);
 }
 
+/* Altavoz del mando: puerto PADSPK mono, con el usuario en primer plano (con
+ * el usuario sistema da 0x80260011: HALLAZGOS.md, log del payload del
+ * 21/12). Se abre una sola vez, la primera vez que hace falta, y no se
+ * cierra: despues de un close la consola puede no dejar reabrir. Si falla
+ * no se reintenta hasta que se vuelva a pedir (apagado -> encendido). */
+static int t_pad = -1;
+static int t_pad_tried;
+
+static void pad_open(void) {
+    t_pad_tried = 1;
+    refresh_fg_user();
+    pthread_mutex_lock(&g_mx);
+    int ok = g_st.user_rc == 0 && g_st.fg_user != 0;
+    uint32_t user = g_st.fg_user;
+    pthread_mutex_unlock(&g_mx);
+    int rc, vrc = 0;
+    if (!ok) {
+        rc = -1;
+        lg("altavoz del mando: no hay usuario en primer plano");
+    } else {
+        rc = sceAudioOutOpen((int32_t)user, PORT_TYPE_PADSPK, 0, AU_GRAIN, AU_RATE, FMT_S16_MONO);
+        lg("sceAudioOutOpen(user=%#x, PADSPK, 0, %u, %u, S16 mono) -> %#x",
+           (unsigned)user, AU_GRAIN, AU_RATE, (unsigned)rc);
+        if (rc >= 1) {
+            int32_t vol[AU_NCH];
+            for (int i = 0; i < AU_NCH; i++) vol[i] = VOL_0DB;
+            vrc = sceAudioOutSetVolume(rc, 0x01, vol);
+            lg("  sceAudioOutSetVolume(PADSPK, 0 dB) -> %#x", (unsigned)vrc);
+            t_pad = rc;
+        }
+    }
+    pthread_mutex_lock(&g_mx);
+    g_st.pad_rc = rc;
+    g_st.pad_port = t_pad;
+    g_st.pad_vol_rc = vrc;
+    g_st.pad_user = ok ? user : 0;
+    pthread_mutex_unlock(&g_mx);
+}
+
 /* ------------------------------------------------------- hilo: fuentes */
 
 #define MAXDELAY (AU_RATE * 60u / 1000u)   /* 60 ms */
@@ -351,7 +409,7 @@ static void port_poll_state(void) {
 static float    t_dmid[MAXDELAY], t_dside[MAXDELAY];
 static unsigned t_dw;
 static float    t_lp1, t_lp2;          /* paso bajo del LFE */
-static float    t_env[AU_NCH];         /* envolvente de la senal de prueba */
+static float    t_env[AU_NCH + 1];     /* envolvente de la senal de prueba (+ mando) */
 static float    t_phase;
 static float    t_pk0, t_pk1, t_pk2;   /* filtro de ruido rosa */
 static uint32_t t_rng = 0x1234567u;
@@ -527,8 +585,8 @@ static float next_signal_sample(int sig) {
         t_pk2 = 0.57000f * t_pk2 + white * 1.0526913f;
         return (t_pk0 + t_pk1 + t_pk2 + white * 0.1848f) * 0.12f;
     }
-    float hz = sig == SIG_TONE_60 ? 60.0f : 440.0f;
-    float amp = sig == SIG_TONE_60 ? 0.5f : 0.3f;
+    float hz = sig == SIG_TONE_60 ? 60.0f : sig == SIG_TONE_120 ? 120.0f : 440.0f;
+    float amp = sig == SIG_TONE_60 ? 0.5f : sig == SIG_TONE_120 ? 0.4f : 0.3f;
     float v = SDL_sinf(t_phase) * amp;
     t_phase += 2.0f * 3.14159265f * hz / (float)AU_RATE;
     if (t_phase > 2.0f * 3.14159265f) t_phase -= 2.0f * 3.14159265f;
@@ -539,7 +597,8 @@ static float next_signal_sample(int sig) {
  * que permite descubrir que parlante es cada indice. */
 /* active = 0: no hay prueba pedida, solo se deja caer la envolvente a cero
  * (sin esto, cortar la prueba hace un clic). */
-static void mix_test(const au_cfg_t *c, int nch, float ph[AU_NCH][AU_GRAIN], int *now, int active) {
+static void mix_test(const au_cfg_t *c, int nch, float ph[AU_NCH][AU_GRAIN], float padb[AU_GRAIN],
+                     int *now, int active) {
     int target = -1;
     if (active && c->tone_auto) {
         if (t_auto_ch >= nch) t_auto_ch = 0;
@@ -552,18 +611,19 @@ static void mix_test(const au_cfg_t *c, int nch, float ph[AU_NCH][AU_GRAIN], int
         t_auto_blk = 0;
         t_auto_ch = 0;
         if (active) target = c->tone_phys;
-        if (target >= nch) target = -1;
+        if (target >= nch && target != AU_PAD) target = -1;
         *now = target;
     }
 
     const float step = 1.0f / 480.0f;   /* rampa de 10 ms: sin clics */
     for (unsigned i = 0; i < AU_GRAIN; i++) {
         float s = next_signal_sample(c->signal);
-        for (int k = 0; k < AU_NCH; k++) {
+        for (int k = 0; k <= AU_PAD; k++) {
             float goal = k == target ? 1.0f : 0.0f;
             if (t_env[k] < goal) { t_env[k] += step; if (t_env[k] > goal) t_env[k] = goal; }
             else if (t_env[k] > goal) { t_env[k] -= step; if (t_env[k] < goal) t_env[k] = goal; }
-            ph[k][i] = s * t_env[k] * c->master;
+            if (k == AU_PAD) padb[i] = s * t_env[k] * c->master * c->pad_gain;
+            else ph[k][i] = s * t_env[k] * c->master;
         }
     }
 }
@@ -587,6 +647,8 @@ static int16_t to_s16(float v) {
 static void *audio_thread(void *arg) {
     (void)arg;
     static int16_t out[AU_GRAIN * AU_NCH] __attribute__((aligned(64)));
+    static int16_t padout[AU_GRAIN] __attribute__((aligned(64)));
+    static float padb[AU_GRAIN];
     static float   outf[AU_GRAIN * AU_NCH] __attribute__((aligned(64)));
     static float lgb[AU_NCH][AU_GRAIN];
     static float ph[AU_NCH][AU_GRAIN];
@@ -631,17 +693,37 @@ static void *audio_thread(void *arg) {
         int nch = au_fmt_nch(fmt_now);
         int testing = c.tone_phys >= 0 || c.tone_auto;
         int fading = 0;
-        for (int k = 0; k < AU_NCH; k++) if (t_env[k] > 0.0f) fading = 1;
+        for (int k = 0; k <= AU_PAD; k++) if (t_env[k] > 0.0f) fading = 1;
+
+        /* El puerto del mando se abre la primera vez que se lo usa. */
+        int pad_need = c.pad_mode != PAD_OFF || c.tone_phys == AU_PAD;
+        static int pad_need_prev;
+        if (pad_need && !pad_need_prev && t_pad < 0) t_pad_tried = 0;   /* pedido de nuevo: reintentar */
+        pad_need_prev = pad_need;
+        if (pad_need && t_pad < 0 && !t_pad_tried) pad_open();
         int tone_now = -1;
         int ended = 0;
 
         memset(ph, 0, sizeof ph);
+        memset(padb, 0, sizeof padb);
         if (testing || fading) {
             /* La musica se pausa (no se decodifica) mientras dura la prueba. */
-            mix_test(&c, nch, ph, &tone_now, testing);
+            mix_test(&c, nch, ph, padb, &tone_now, testing);
         } else {
             if (t_dec) {
                 ended = !mix_file(&c, lgb);
+                if (c.pad_mode != PAD_OFF) {
+                    /* Altavoz del mando: se toma la mezcla logica antes de las
+                     * ganancias por canal; tiene su propia ganancia. */
+                    float g = c.pad_gain * c.master;
+                    for (unsigned i = 0; i < AU_GRAIN; i++) {
+                        float v;
+                        if (c.pad_mode == PAD_CENTER) v = lgb[LG_C][i];
+                        else if (c.pad_mode == PAD_SURROUND) v = 0.5f * (lgb[LG_SL][i] + lgb[LG_SR][i]);
+                        else v = 0.5f * (lgb[LG_FL][i] + lgb[LG_FR][i]) + 0.5f * lgb[LG_C][i];
+                        padb[i] = v * g;
+                    }
+                }
                 const int *map = au_map_for(&c, fmt_now);
                 for (int k = 0; k < AU_NCH; k++) {
                     float g = c.mute[k] ? 0.0f : c.gain[k] * c.master;
@@ -676,10 +758,30 @@ static void *audio_thread(void *arg) {
             }
         }
 
+        float padpk = 0.0f;
+        int pad_rc = 0;
+        if (t_pad >= 0) {
+            for (unsigned i = 0; i < AU_GRAIN; i++) {
+                float a = padb[i] < 0 ? -padb[i] : padb[i];
+                if (a > padpk) padpk = a;
+                padout[i] = to_s16(padb[i]);
+            }
+        }
+
         int rc = 0;
-        if (t_port >= 0) {
+        if (t_port >= 0 && t_pad >= 0) {
+            /* los dos puertos juntos, al ritmo del reloj de audio */
+            ao_output_param_t op[2] = {
+                { t_port, is_float ? (const void *)outf : (const void *)out },
+                { t_pad, padout },
+            };
+            rc = sceAudioOutOutputs(op, 2);
+            pad_rc = rc;
+        } else if (t_port >= 0) {
             /* bloquea al ritmo del reloj de audio */
             rc = sceAudioOutOutput(t_port, is_float ? (const void *)outf : (const void *)out);
+        } else if (t_pad >= 0) {
+            pad_rc = rc = sceAudioOutOutput(t_pad, padout);
         } else {
             usleep(AU_GRAIN * 1000000u / AU_RATE);  /* sin puerto: mantener el ritmo */
         }
@@ -693,6 +795,8 @@ static void *audio_thread(void *arg) {
         if (t_port >= 0 && rc < 0) g_st.out_err++;
         unsigned long nerr = g_st.out_err;
         memcpy(g_st.peak, pk, sizeof pk);
+        g_st.pad_peak = padpk;
+        if (t_pad >= 0 && pad_rc < 0) g_st.pad_err++;
         g_st.tone_now = testing ? tone_now : -1;
         if (t_dec) g_st.pos_s = (double)dec_out_frames(t_dec) / AU_RATE;
         pthread_mutex_unlock(&g_mx);
@@ -725,12 +829,14 @@ static void *audio_thread(void *arg) {
 
     track_close();
     port_close();
+    if (t_pad >= 0) { sceAudioOutClose(t_pad); t_pad = -1; }
     return NULL;
 }
 
 int au_start(const au_cfg_t *c) {
     memset(&g_st, 0, sizeof g_st);
     g_st.port = -1;
+    g_st.pad_port = -1;
     g_st.track = -1;
     g_st.tone_now = -1;
     snprintf(g_st.src, sizeof g_st.src, "nada");

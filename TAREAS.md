@@ -52,5 +52,10 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Probar la 0.3 de Surround Test desde la raiz del pendrive (corrige el crash al abrir)
 - [ ] Si la 0.3 se cae, mandar /data/surround-test (crash.txt, log.txt) y el debug.log de ShadowMount+
 - [ ] Copiar musica a PPSA99515/music en el pendrive (o listarla en music/index.txt)
+- [ ] Probar la 0.4: que la musica aparezca sola, sin index.txt (mirar elevacion en system.txt)
+- [ ] Probar en la 0.4 el altavoz del mando (fila M en Parlantes y opcion en Mezcla)
+- [ ] Configurar los traseros como large en el receiver o probarlos con el tono de 120 Hz
+- [ ] Convertir shadows.mp3 (es un M4A/AAC) a MP3 o FLAC
+- [ ] Decidir si la app debe reproducir M4A/AAC (libfaad de pacbrew + demuxer MP4)
 
 ## Completadas

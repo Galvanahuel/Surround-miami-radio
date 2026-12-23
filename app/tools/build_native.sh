@@ -49,6 +49,7 @@ make -C "$work" app \
     PACBREW_PACKAGES= \
     PACBREW_INCLUDE_PATHS=include \
     PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a" \
+    APP_LAPY_HELPER=1 \
     USE_CCACHE="${USE_CCACHE:-0}"
 
 # 3b. Cada import tiene que existir en la consola, y nada puede usar

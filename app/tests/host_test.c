@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "../src/audio.h"
+#include "../src/decode.h"
 
 /* ------------------------------------------------------------ stubs sce */
 
@@ -34,9 +35,20 @@ static unsigned n0;
 
 int32_t sceAudioOutInit(void) { return 0; }
 
+static int    pad_opens, pad_param = -1;
+static uint32_t pad_user_seen;
+static double pad_sumsq;
+static unsigned long pad_n, outputs_calls;
+
 int32_t sceAudioOutOpen(int32_t user, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param) {
-    (void)user; (void)type; (void)index;
+    (void)index;
     if (len != AU_GRAIN || freq != 48000) return (int32_t)0x80260006;
+    if (type == 4) {                    /* PADSPK: puerto aparte, no toca el principal */
+        pthread_mutex_lock(&mx);
+        pad_opens++; pad_param = (int)param; pad_user_seen = (uint32_t)user;
+        pthread_mutex_unlock(&mx);
+        return 0x30000001;
+    }
     pthread_mutex_lock(&mx);
     int rc = fail_open ? (int32_t)0x80260011 : 0x20000000 + (++open_count);
     if (!fail_open) cur_param = (int)param;
@@ -58,8 +70,35 @@ int sceUserServiceGetForegroundUser(uint32_t *u) { *u = 0x1001; return 0; }
 
 float SDL_sinf(float x) { return sinf(x); }
 
+static void record_main(const void *p);
+
 int32_t sceAudioOutOutput(int32_t h, const void *p) {
     (void)h;
+    record_main(p);
+    usleep(300);   /* mucho mas rapido que el reloj real */
+    return 0;
+}
+
+typedef struct { int32_t handle; const void *ptr; } out_param_t;
+int32_t sceAudioOutOutputs(out_param_t *op, uint32_t num) {
+    pthread_mutex_lock(&mx);
+    outputs_calls++;
+    pthread_mutex_unlock(&mx);
+    for (uint32_t n = 0; n < num; n++) {
+        if (op[n].handle == 0x30000001) {
+            const int16_t *b = op[n].ptr;
+            pthread_mutex_lock(&mx);
+            if (capturing) for (unsigned i = 0; i < AU_GRAIN; i++) { double v = b[i] / 32767.0; pad_sumsq += v * v; pad_n++; }
+            pthread_mutex_unlock(&mx);
+        } else {
+            record_main(op[n].ptr);
+        }
+    }
+    usleep(300);
+    return 0;
+}
+
+static void record_main(const void *p) {
     pthread_mutex_lock(&mx);
     int nch = au_fmt_nch(cur_param);
     int fl = au_fmt_is_float(cur_param);
@@ -76,8 +115,6 @@ int32_t sceAudioOutOutput(int32_t h, const void *p) {
     }
     out_blocks++;
     pthread_mutex_unlock(&mx);
-    usleep(300);   /* mucho mas rapido que el reloj real */
-    return 0;
 }
 
 /* ------------------------------------------------------------- helpers */
@@ -100,7 +137,7 @@ static void wait_blocks(unsigned long n) {
 static void capture(unsigned long blocks) {
     pthread_mutex_lock(&mx);
     memset(sum, 0, sizeof sum); memset(sumsq, 0, sizeof sumsq);
-    nsamp = 0; n0 = 0; capturing = 1;
+    nsamp = 0; n0 = 0; pad_sumsq = 0; pad_n = 0; capturing = 1;
     pthread_mutex_unlock(&mx);
     wait_blocks(blocks);
     pthread_mutex_lock(&mx);
@@ -110,6 +147,7 @@ static void capture(unsigned long blocks) {
 
 static double mean(int k) { return nsamp ? sum[k] / nsamp : 0; }
 static double rms(int k)  { return nsamp ? sqrt(sumsq[k] / nsamp) : 0; }
+static double pad_rms(void) { return pad_n ? sqrt(pad_sumsq / pad_n) : 0; }
 
 static void check(int ok, const char *what) {
     printf("  [%s] %s\n", ok ? "ok" : "FALLA", what);
@@ -234,6 +272,61 @@ int main(int argc, char **argv) {
     check(!st.playing, "la reproduccion se detuvo sola");
     printf("  aviso mostrado: %s\n", st.err);
     check(st.err[0] != 0, "hay un aviso para la interfaz");
+
+    puts("9) altavoz del mando: tono y musica por el puerto PADSPK");
+    c.tone_phys = AU_PAD; c.tone_auto = 0; c.signal = SIG_TONE_440; c.pad_gain = 1.0f;
+    au_set_cfg(&c);
+    wait_blocks(6);
+    capture(10);
+    au_get_status(&st);
+    pthread_mutex_lock(&mx);
+    check(pad_opens == 1, "abrio un puerto PADSPK (type 4)");
+    check(pad_param == 0, "en S16 mono (param 0)");
+    check(pad_user_seen == 0x1001, "con el usuario en primer plano, no el sistema");
+    check(outputs_calls > 0, "manda los dos puertos juntos con sceAudioOutOutputs");
+    pthread_mutex_unlock(&mx);
+    check(st.pad_port >= 0, "el estado muestra el puerto del mando abierto");
+    check(pad_rms() > 0.1, "el tono suena en el mando");
+    check(rms(0) < 0.001 && rms(4) < 0.001, "y no en los parlantes");
+    c.tone_phys = -1; c.pad_mode = PAD_MIX;
+    au_set_cfg(&c);
+    au_set_tracks(tracks, 2);
+    au_play(0);
+    wait_blocks(6);
+    capture(10);
+    check(pad_rms() > 0.01, "la musica (mezcla mono) llega al mando");
+    c.pad_mode = PAD_OFF;
+    au_set_cfg(&c);
+    wait_blocks(4);
+    capture(6);
+    check(pad_rms() < 0.0005, "apagado: el mando queda en silencio");
+    pthread_mutex_lock(&mx);
+    check(pad_opens == 1, "el puerto del mando se abrio una sola vez");
+    pthread_mutex_unlock(&mx);
+
+    puts("10) formato por el contenido, no por la extension");
+    {
+        char fake[AU_PATH_MAX], m4a[AU_PATH_MAX], err[160];
+        snprintf(fake, sizeof fake, "%s/wav_con_extension_mp3.mp3", dir);
+        snprintf(m4a, sizeof m4a, "%s/m4a_con_extension_mp3.mp3", dir);
+        FILE *src = fopen(tracks[0], "rb"), *dst = fopen(fake, "wb");
+        if (src && dst) { char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof buf, src)) > 0) fwrite(buf, 1, n, dst); }
+        if (src) fclose(src);
+        if (dst) fclose(dst);
+        FILE *m = fopen(m4a, "wb");
+        if (m) { static const unsigned char h[16] = { 0, 0, 0, 0x1c, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 2, 0 }; fwrite(h, 1, sizeof h, m); fclose(m); }
+        err[0] = 0;
+        dec_t *d = dec_open(fake, err, sizeof err);
+        check(d != NULL, "un WAV con extension .mp3 se abre igual");
+        if (d) { check(!strcmp(dec_kind(d), "WAV"), "y se decodifica como WAV"); dec_close(d); }
+        err[0] = 0;
+        d = dec_open(m4a, err, sizeof err);
+        printf("  mensaje: %s\n", err);
+        check(d == NULL && strstr(err, "M4A") != NULL, "un M4A con extension .mp3 da un mensaje claro");
+        if (d) dec_close(d);
+        remove(fake);
+        remove(m4a);
+    }
 
     au_shutdown();
     printf("\n%s (%d fallas)\n", fails ? "HAY FALLAS" : "TODO OK", fails);

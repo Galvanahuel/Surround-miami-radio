@@ -65,14 +65,26 @@ Copiá archivos **WAV, MP3 o FLAC** a la carpeta **`music/`** de la app
 frecuencia (se resamplea a 48 kHz). Un FLAC o WAV de **6 u 8 canales** se reproduce con
 sus canales originales: es la mejor prueba de surround real.
 
-Dentro de su sandbox, una app puede abrir archivos pero ShadowMount+ no la deja
-**listar** carpetas (lo documenta OliSe Player). Por eso:
-- Al arrancar, la app le pide a etaHEN el "jailbreak a pedido" (escribe su pid en
-  `/download0/etahen_jailbreak`), igual que OliSe. Si etaHEN lo concede, la app lista
-  las carpetas y también busca en `/data/surround-test/music` y en el USB (`/surround`,
-  `/music` o `/musica`).
-- Si no, escribí los nombres de los archivos en **`music/index.txt`**, uno por línea:
-  la app abre cada archivo por su nombre.
+El formato se reconoce por el contenido, no por la extensión: un WAV o FLAC renombrado
+a `.mp3` suena igual. Un **M4A/AAC** (aunque diga `.mp3`, como pasó con `shadows.mp3`)
+o un OGG da un aviso claro: hay que convertirlo a MP3 o FLAC.
+
+Dentro de su sandbox, una app puede abrir archivos pero no **listar** carpetas
+(`EPERM`; en la 0.3 pasó con `/app0`, `/data` y `/mnt/usb0`). La app lo resuelve igual
+que OliSe Player, en este orden:
+1. Le pide a etaHEN el "jailbreak a pedido" (escribe su pid en
+   `/download0/etahen_jailbreak`). En la 0.3 etaHEN no respondió.
+2. Si etaHEN no responde, usa el cliente de **elevación de la plantilla**
+   (`src/elevation/`, de `examples/sandbox-elevation`): le pasa `lapy.elf` (que viene
+   en la carpeta de la app) al cargador de ELF local, puerto 9021, y verifica que puede
+   escribir y listar `/data` (plantilla, `docs/SANDBOX_ELEVATION.md`). La plantilla lo
+   probó en firmware 6.02 y 12.70; en 13.60 lo confirma esta prueba.
+3. Si ninguno funciona, queda el respaldo de **`music/index.txt`** (un nombre por línea).
+
+Con permiso para listar, la app busca en `music/` de la app, en
+`/data/surround-test/music` y en el USB (`/surround`, `/music` o `/musica`).
+`system.txt` y `status.txt` dicen qué camino funcionó (`elevacion (lapy.elf): estado N
+via ...`; 0 = ok).
 
 ## Uso
 
@@ -82,7 +94,7 @@ Dentro de su sandbox, una app puede abrir archivos pero ShadowMount+ no la deja
 | Arriba / Abajo | Moverse |
 | Izquierda / Derecha | Cambiar el valor de la fila |
 | X | Acción de la fila |
-| Triángulo | Cambiar la señal de prueba (tono 440 Hz, tono 60 Hz, ruido rosa) |
+| Triángulo | Cambiar la señal de prueba (tono 440 Hz, tono 60 Hz, ruido rosa, tono 120 Hz) |
 | PS | Salir (cerrar la app desde el menú de la consola) |
 
 **Parlantes:** una fila por índice físico del puerto. X hace sonar la señal solo por
@@ -90,13 +102,24 @@ ese índice; cuadrado los recorre todos solos (1,5 s cada uno); círculo para. A
 anotás qué parlante es cada índice. Para el subwoofer usá el tono de 60 Hz: el
 receiver filtra el LFE y un tono de 440 Hz casi no se oye ahí.
 
+**El tono de 60 Hz no suena en los traseros, y no es la app:** la app lo manda igual a
+cualquier índice. Lo decide el receiver: si los parlantes traseros están configurados
+como "chicos" (small), el receiver les saca los graves por debajo del corte (80-120 Hz)
+y los manda al subwoofer. Por eso, con el tono de 60 Hz en un trasero, lo que suena es el
+sub. Para que suenen los traseros, configurarlos como "grandes" (large) en el receiver, o
+probar con el **tono de 120 Hz**, que queda por encima del corte típico.
+
+La última fila, **Altavoz del mando**, hace sonar la señal en el parlante del
+DualSense (puerto `PADSPK`, mono, con el usuario en primer plano).
+
 **Música:** X reproduce, círculo para, L2/R2 pista anterior o siguiente. La prueba de
 parlantes pausa la música mientras suena.
 
 **Mezcla:** modo de mezcla para archivos estéreo (Original = solo frontales; Upmix
 matriz = mid/side con retardo Haas a los surround; Todos los parlantes = copia a
-todos), volumen, retardo, ganancia y silencio por canal, y el **mapa** de cada canal
-lógico al índice físico.
+todos), volumen, retardo, ganancia y silencio por canal, el **altavoz del mando**
+(apagado, mezcla mono, canal central o surround) con su volumen, y el **mapa** de cada
+canal lógico al índice físico.
 
 **Puerto:** formato (S16 o float, en estéreo, 8 canales u 8 canales STD), usuario
 (sistema `0xFF` o el usuario en primer plano), reabrir el puerto y guardar la
@@ -213,6 +236,10 @@ stubs de las funciones `sce*` y verifica, sin consola:
 - fpPS4: `src/audio/ps4_libsceaudioout.pas`
 
 ## Licencias
+
+- `src/elevation/` es el cliente de elevación de ps5-native-app-boilerplate
+  (GPL-3.0-or-later) y `lapy.elf` es el helper de PS5-Lapy-JB-Daemon (MIT; la plantilla
+  lo empaqueta con `licenses/Lapy-MIT.txt`).
 
 - `src/video.c` adapta código de ps5-native-app-boilerplate, `src/diag.c` porta el
   ejemplo crash-report de su versión en ProsperoStore y `src/compat_native.c` copia
