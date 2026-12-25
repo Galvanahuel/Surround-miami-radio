@@ -30,6 +30,7 @@
 
 #include "audio.h"
 #include "decode.h"
+#include "formats.h"
 #include "diag.h"
 #include "video.h"
 #include "elevation/elevate_c.h"
@@ -38,7 +39,7 @@
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.5"
+#define APP_VERSION "0.6"
 /* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
 #define TITLE_ID    "PPSA99515"
 
@@ -488,7 +489,7 @@ static char *trim_path(char *line) {
 static int roots_save(void) {
     FILE *f = fopen(g_roots_path, "w");
     if (!f) { lg("no se pudo escribir %s: %d", g_roots_path, errno); return -1; }
-    fprintf(f, "# Surround Test: carpetas donde buscar musica (WAV, MP3, FLAC), con\n"
+    fprintf(f, "# Surround Test: carpetas donde buscar musica, con\n"
                "# todas sus subcarpetas. Una por linea; las que empiezan con # no se usan.\n"
                "# Se eligen en la pagina Carpetas de la app. /mnt/usb0 es todo el primer USB.\n");
     for (int i = 0; i < g_nroots; i++) fprintf(f, "%s\n", g_roots[i]);
@@ -777,6 +778,28 @@ static void poll_scanner(void) {
                  "El escáner no respondió. Probá cargar music-scan.elf con PLDMGR (la lista se actualiza sola).");
         toast("El escáner de música no respondió");
     }
+}
+
+/* Al enchufar un USB o un disco con la app abierta, buscar de nuevo sola. La
+ * app no puede listar carpetas, pero si preguntar si una existe. */
+static void poll_drives(void) {
+    static Uint32 last, since;
+    static int known = -1, seen;
+    Uint32 now = SDL_GetTicks();
+    if (now - last < 1000) return;
+    last = now;
+    int m = 0;
+    struct stat st;
+    for (size_t i = 0; i < sizeof k_walk_roots / sizeof k_walk_roots[0]; i++)
+        if (stat(k_walk_roots[i], &st) == 0) m |= 1 << i;
+    if (known < 0) { known = seen = m; return; }
+    if (m != seen) { seen = m; since = now; return; }
+    if (m == known || now - since < 2000 || g_scan_wait) return;   /* esperar a que se estabilice */
+    const int added = m & ~known;
+    known = m;
+    if (!added) return;
+    lg("unidad nueva conectada: busco musica de nuevo");
+    scan_tracks();
 }
 
 /* ------------------------------------------------------------ paginas */
@@ -1100,7 +1123,7 @@ static void draw_page_music(const au_status_t *st) {
 
     if (!g_ntracks) {
         int y = LIST_Y + 40;
-        text(56, y, BODY, C_TEXT, "No encontré archivos de música (WAV, MP3 o FLAC)."); y += LINE * 2;
+        text(56, y, BODY, C_TEXT, "No encontré música. Formatos: " FMT_NAMES "."); y += LINE * 2;
         if (g_scan_wait) { text(56, y, SMALL, C_YELLOW, "Buscando en las carpetas elegidas..."); y += LINE; }
         else if (g_scan_msg[0]) { textf(56, y, SMALL, C_YELLOW, "%.100s", g_scan_msg); y += LINE; }
         text(56, y, SMALL, C_DIM, "Se busca en la carpeta music/ de la app y en las carpetas de la página Carpetas,"); y += LINE;
@@ -1474,6 +1497,7 @@ int main(int argc, char *argv[]) {
             last_rep = now;
         }
         poll_scanner();
+        poll_drives();
         vid_begin();
         draw();
         if (vid_end() != 0) {

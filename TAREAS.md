@@ -81,6 +81,8 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Mod v3: apagar la radio y manejar unos minutos para confirmar que no se enciende sola
 - [ ] Mod v3: confirmar que la musica baja cuando habla un acompanante o el locutor
 - [ ] Mod v3: si no baja con los dialogos, mandar surround.log, estado.txt y mezcla.bin
+- [ ] App 0.6: probar M4A/AAC, OGG y Opus (We Live And Die In The Shadows ya deberia sonar)
+- [ ] App 0.6: ver si aparecen los temas de Portal 2; si no, mandar tracks.txt y biblioteca.txt
 
 ## Completadas
 

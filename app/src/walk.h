@@ -22,19 +22,12 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "formats.h"
+
 #define WALK_PATH        512
 #define WALK_MAX_DEPTH   12
 #define WALK_MAX_DIRS    30000
 #define WALK_MAX_SECONDS 25
-
-/* Los mismos formatos que dec_is_supported() de la app (src/decode.c). */
-static inline int walk_is_music(const char *name) {
-    size_t n = strlen(name);
-    if (n >= 4 && !strcasecmp(name + n - 4, ".wav"))  return 1;
-    if (n >= 4 && !strcasecmp(name + n - 4, ".mp3"))  return 1;
-    if (n >= 5 && !strcasecmp(name + n - 5, ".flac")) return 1;
-    return 0;
-}
 
 /* Carpetas que nunca tienen musica y pueden tener muchisimos archivos. */
 static inline int walk_skip_dir(const char *name) {
@@ -92,7 +85,7 @@ static inline void walk_dir(walk_t *w, const char *dir, int depth) {
         int n = snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
         if (n <= 0 || n >= (int)sizeof path) continue;    /* ruta demasiado larga */
         int k = walk_kind(path, e);
-        if (k == 0 && e->d_name[0] != '.' && walk_is_music(e->d_name)) {
+        if (k == 0 && e->d_name[0] != '.' && fmt_is_music(e->d_name)) {
             w->tracks++;
             w->on_track(w->ctx, path);
         } else if (k == 1 && depth < WALK_MAX_DEPTH && !walk_skip_dir(e->d_name)) {

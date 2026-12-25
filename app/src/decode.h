@@ -1,4 +1,5 @@
-/* Surround Test - decodificacion de WAV, MP3 y FLAC con dr_libs, y resampleo
+/* Surround Test - decodificacion y resampleo. WAV, AIFF, MP3 y FLAC con
+ * dr_libs; AAC (M4A y ADTS) con faad2; Vorbis y Opus con las de Xiph. Resampleo
  * lineal a 48 kHz (sceAudioOut solo se usa a 48000 en todo el codigo de
  * referencia: SDL_ps5audio.c fuerza spec.freq = 48000). */
 #pragma once

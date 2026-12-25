@@ -40,7 +40,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes clang-18 lld-18 make ninja-build ccache pkg-config \
-              tar unzip wget curl git build-essential libsdl2-dev
+              tar unzip wget curl git build-essential libsdl2-dev \
+              ffmpeg libfaad-dev libvorbis-dev libogg-dev libopus-dev
 
       # El motor de audio real (audio.c + decode.c) contra stubs de sce*, en la PC.
       - name: Prueba del motor de audio en el host

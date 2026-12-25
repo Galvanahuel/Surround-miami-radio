@@ -5,7 +5,8 @@
 # Es lo mismo que hacen los ejemplos de la plantilla (su Makefile,
 # update-check-example): tools/build.sh con APP_SOURCE_DIR, APP_PARAM y
 # APP_SCE_SYS apuntando a otra carpeta. La SDL2 de pacbrew se enlaza como en
-# OliSe Player: como archivos sueltos (libSDL2.a, libiconv.a), porque su
+# OliSe Player: como archivos sueltos (libSDL2.a, libiconv.a, y los
+# decodificadores libfaad, libvorbis, libogg y libopus), porque su
 # pkg-config agrega -lSce* que el enlazador de la plantilla no resuelve.
 #
 # Necesita Linux o WSL con clang-18, lld-18, ninja, python3, git, curl y wget
@@ -58,7 +59,7 @@ make -C "$work" app \
     APP_ASSETS= \
     PACBREW_PACKAGES= \
     PACBREW_INCLUDE_PATHS=include \
-    PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a" \
+    PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a lib/libfaad.a lib/libvorbisfile.a lib/libvorbis.a lib/libogg.a lib/libopus.a" \
     APP_LAPY_HELPER=1 \
     APP_ROOT_FILES=surround/music-scan.elf \
     USE_CCACHE="${USE_CCACHE:-0}"
@@ -81,9 +82,8 @@ mkdir -p "$out/music"
 cp "$app/music/LEEME.txt" "$out/music/LEEME.txt"
 # index.txt: los archivos de música que vengan en app/music (respaldo para
 # cuando la consola no deja listar la carpeta).
-( cd "$app/music" && ls -1 2>/dev/null | grep -iE '\.(wav|mp3|flac)$' || true ) > "$out/music/index.txt"
-find "$app/music" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.flac' \) \
-    -exec cp {} "$out/music/" \;
+( cd "$app/music" && ls -1 2>/dev/null | grep -iE '\.(mp3|m4a|m4b|aac|ogg|oga|opus|flac|wav|aif|aiff)$' || true ) > "$out/music/index.txt"
+find "$app/music" -maxdepth 1 -type f ! -name LEEME.txt ! -name '.*' -exec cp {} "$out/music/" \;
 
 # La consola solo arranca una app con permisos 777 (ProsperoStore, README,
 # CE-107750-0). El zip guarda cada entrada como 0777, como el de la plantilla.

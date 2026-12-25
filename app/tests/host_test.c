@@ -322,7 +322,7 @@ int main(int argc, char **argv) {
         err[0] = 0;
         d = dec_open(m4a, err, sizeof err);
         printf("  mensaje: %s\n", err);
-        check(d == NULL && strstr(err, "M4A") != NULL, "un M4A con extension .mp3 da un mensaje claro");
+        check(d == NULL && strstr(err, "M4A") != NULL, "un M4A roto con extension .mp3 da un mensaje claro");
         if (d) dec_close(d);
         remove(fake);
         remove(m4a);

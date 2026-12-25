@@ -60,7 +60,8 @@ Si no aparece en el menú, mirá `/data/shadowmount/debug.log`.
 
 ### Música
 
-La app busca archivos **WAV, MP3 o FLAC** sola, con todas las subcarpetas, en:
+La app busca sola archivos **MP3, M4A/AAC, OGG, Opus, FLAC, WAV y AIFF**, con todas las
+subcarpetas, en:
 - la carpeta **`music/`** de la app (`PPSA99515/music/`);
 - las carpetas de la página **Carpetas**. Por defecto son `/data/surround-test/music` y
   los dos primeros USB **enteros** (`/mnt/usb0` y `/mnt/usb1`). Ahí aparecen también los
@@ -76,8 +77,14 @@ WAV de **6 u 8 canales** se reproduce con sus canales originales: es la mejor pr
 surround real.
 
 El formato se reconoce por el contenido, no por la extensión: un WAV o FLAC renombrado
-a `.mp3` suena igual. Un **M4A/AAC** (aunque diga `.mp3`, como pasó con `shadows.mp3`)
-o un OGG da un aviso claro: hay que convertirlo a MP3 o FLAC.
+a `.mp3` suena igual, y también un M4A que diga `.mp3`, como `shadows.mp3`. No se
+reproducen, y la app lo avisa: M4A sin pérdida (ALAC), M4A protegido, WMA, APE, WavPack y
+DSD. Hay que convertirlos a FLAC, MP3 o M4A (AAC).
+
+Si enchufás un USB con la app abierta, la búsqueda se repite sola.
+
+**CD de audio:** la PS5 no lee CD. Sony lo tiene en su lista de discos no compatibles, así
+que ninguna app puede reproducirlos. Hay que pasar el disco a FLAC o MP3 en una PC.
 
 **Cómo busca sin poder listar carpetas.** Dentro de su sandbox, una app puede abrir
 archivos pero no **listar** carpetas (`EPERM`; en la 0.3 pasó con `/app0`, `/data` y

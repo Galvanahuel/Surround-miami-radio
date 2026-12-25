@@ -25,13 +25,13 @@ int main(int argc, char **argv) {
     D("sce_sys"); D("$RECYCLE.BIN"); D("CUSA12345-app");
     F("a.mp3"); F("Rock/b.FLAC"); F("Rock/Album 1/c.wav"); F("Rock/Album 1/cover.jpg");
     F(".oculta/d.mp3"); F("PPSA01234/x/e.mp3"); F("sce_sys/f.mp3"); F("$RECYCLE.BIN/g.mp3");
-    F("CUSA12345-app/h.mp3"); F("i.m4a"); F("._j.mp3");
+    F("CUSA12345-app/h.mp3"); F("i.M4A"); F("k.opus"); F("l.txt"); F("m3"); F("._j.mp3");
     walk_t w = { cb, 0, 0, 0, 0, 0, time(NULL) };
     int k = walk_root(&w, r);
     int bad = walk_root(&w, "/no/existe/xyz");
     for (int i = 0; i < n; i++) printf("  %s\n", got[i]);
     printf("pistas %d, carpetas %d, inexistente %d, cortado %d\n", k, w.dirs, bad, w.cut);
-    int ok = k == 3 && n == 3 && bad == -1 && !w.cut && w.dirs == 3;
+    int ok = k == 5 && n == 5 && bad == -1 && !w.cut && w.dirs == 3;
     puts(ok ? "walk: todo bien" : "walk: FALLA");
     return !ok;
 }

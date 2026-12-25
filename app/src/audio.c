@@ -851,8 +851,15 @@ int au_start(const au_cfg_t *c) {
     refresh_fg_user();
 
     g_quit = 0;
-    if (pthread_create(&g_thr, NULL, audio_thread, NULL) != 0) {
-        lg("pthread_create fallo: %d", errno);
+    /* Pila explicita: los decodificadores de Opus, Vorbis y AAC usan decenas de
+     * KB de pila, y el tamano por defecto de la consola no esta documentado. */
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 1024 * 1024);
+    int prc = pthread_create(&g_thr, &at, audio_thread, NULL);
+    pthread_attr_destroy(&at);
+    if (prc != 0) {
+        lg("pthread_create fallo: %d", prc);
         return -1;
     }
     g_running = 1;
