@@ -49,7 +49,7 @@ endif
 CFLAGS := -Wall -g -O2
 
 $(ELF): main.c duck.h web.h ingame_bin.h ingame/state.h ingame/boot_bin.h
-	$(CC) $(CFLAGS) -o $@ main.c -lm
+	$(CC) $(CFLAGS) -o $@ main.c
 
 test: build/host_test build/duck_test
 	./build/host_test
