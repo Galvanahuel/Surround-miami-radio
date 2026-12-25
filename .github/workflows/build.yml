@@ -45,7 +45,13 @@ jobs:
 
       # El motor de audio real (audio.c + decode.c) contra stubs de sce*, en la PC.
       - name: Prueba del motor de audio en el host
-        run: make -C app test
+        run: |
+          set -o pipefail
+          make -C app test 2>&1 | tee prueba.log || {
+            # A la vista en la corrida, sin abrir el registro.
+            echo "::error::$(grep -aE 'FALLA|ERROR|error|SUMMARY|#[0-4] |canal ' prueba.log | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          }
 
       - name: Compilar la app (plantilla ps5-native-app-boilerplate)
         run: make -C app
