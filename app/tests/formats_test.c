@@ -57,6 +57,7 @@ static void check_file(const char *path, const char *name) {
     if (!strncmp(name, "no_", 3)) {
         ok = n == 0 && strstr(info, "no soportado");
     } else {
+        const int mono = !strncmp(name, "mono_", 5);     /* el mismo tono en los dos canales */
         int want = atoi(strrchr(name, '_') + 1);
         ok = ch == want && n > 48000 * 29 / 10 && n < 48000 * 32 / 10 && (total == 0 || fabs(total - 3) < 0.15);
         for (int c = 0; ok && c < ch; c++) {
@@ -66,7 +67,7 @@ static void check_file(const char *path, const char *name) {
             }
             for (int k = 0; k < ch; k++) {
                 double a = amp(ch, c, 300 + 200 * k, 48000, 48000);
-                if (k == c ? fabs(a - 0.25) > 0.04 : a > 0.03) {
+                if (k == (mono ? 0 : c) ? fabs(a - 0.25) > 0.04 : a > 0.03) {
                     printf("    canal %d, tono %d: %.3f\n", c, k, a);
                     ok = 0;
                 }

@@ -18,7 +18,7 @@ ff -f lavfi -i "$s2" -c:a aac -b:a 192k -movflags frag_keyframe+empty_moov+defau
 ff -f lavfi -i "$s2" -c:a aac -b:a 192k -f mp4 "$out/m4a_disfrazado_2.mp3"
 ff -f lavfi -i "$s2" -c:a aac -b:a 192k "$out/adts_2.aac"
 ff -f lavfi -i "$s2" -c:a aac -b:a 192k -write_id3v2 1 -metadata title=prueba "$out/adts_id3_2.aac"
-ff -f lavfi -i "$s1" -c:a aac -b:a 128k "$out/aac_1.m4a"
+ff -f lavfi -i "$s1" -c:a aac -b:a 128k "$out/mono_2.m4a"      # faad entrega el mono en dos canales iguales
 ff -f lavfi -i "$s6" -c:a aac -b:a 448k "$out/aac_6.m4a"
 ff -f lavfi -i "$s2" -c:a libvorbis -q:a 6 "$out/vorbis_2.ogg"
 ff -f lavfi -i "$s6" -c:a libvorbis -q:a 6 "$out/vorbis_6.ogg"
