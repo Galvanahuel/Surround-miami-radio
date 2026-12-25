@@ -26,6 +26,16 @@ En modo `sumar`, los frontales siguen siendo los del juego, con su volumen, la p
 en los diálogos. El mod solo agrega centro y traseros. Si el puerto no llega a abrir, no se pierde
 nada.
 
+**Volumen en los diálogos (v3).** El mod copia la radio antes de que el juego le aplique el volumen,
+y nadie publicó dónde guarda el juego ese volumen. Por eso el payload lo **mide**: compara la radio
+capturada con los buffers del mixer del juego, encuentra los que ya la tienen a su volumen final y
+baja la música del mod en la misma proporción. Solo lee memoria, no toca nada del juego. Está
+probado contra un mixer simulado (`tests/duck_test.c`), todavía no en la consola. Si no encuentra
+ningún buffer, la música queda a volumen normal. En `reemplazar` no hay nada que medir y no baja.
+
+**Al cerrar el juego (v3).** El payload queda cargado, espera al próximo arranque y se vuelve a
+instalar solo, también si el juego se cierra con un error.
+
 ## Probarlo
 
 1. Copiá `radio-surround.elf` a la carpeta de payloads y cargalo con PLDMGR, **antes o después** de
@@ -48,7 +58,11 @@ tiempo real:
 - **Modo:** sumar o reemplazar. **Mezcla:** todos los parlantes o envolvente.
 - **Atraso:** `Buffer` (latencia_ms) y `Retardo extra` (retardo_ms). Si escuchás eco, bajá los
   dos. Si hay cortes, subí el buffer.
-- Volumen general y por grupo de parlantes, mapa de canales, pitido de prueba y botón de apagado.
+- **Volumen del mod:** un número de 0 a 100, con botones − y +. 100 es el nivel original de la radio
+  y cada paso se nota parecido. El valor inicial es 60.
+- **Diálogos:** cuánto baja la música cuando habla un acompañante o el locutor. 100 % baja lo mismo
+  que el juego, 0 no baja.
+- Balance por grupo de parlantes, mapa de canales, pitido de prueba y botón de apagado.
 - Estado en vivo: si estás en un vehículo, la emisora, si el puerto abrió y los picos de los 8
   canales.
 
@@ -64,7 +78,8 @@ versión distinta sobre un juego que ya tiene la vieja, el aviso dice "reinicia 
 
 | Archivo | Qué es |
 |---|---|
-| `config.txt` | La configuración. Se crea la primera vez y se relee sola cada 2 s. Lo más cómodo es cambiarla desde el menú web. Una config de la versión 1 se migra sola: conserva modo, volúmenes y mapa, y toma los atrasos nuevos. |
+| `config.txt` | La configuración. Se crea la primera vez y se relee sola cada 2 s. Lo más cómodo es cambiarla desde el menú web. Una config de una versión anterior se migra sola: conserva el modo, el balance y el mapa, y toma el volumen nuevo. |
+| `mezcla.bin` | Solo aparece si el mod no encontró el volumen de la radio en el juego: una muestra del mixer para analizarla en la PC. |
 | `estado.txt` | Contadores cada segundo: hook, hilo, `sceAudioOutOpen`, picos por canal. |
 | `surround.log` | El log de esta sesión (`surround.prev.log` es el de la anterior). |
 
@@ -74,13 +89,14 @@ versión distinta sobre un juego que ya tiene la vieja, el aviso dice "reinicia 
 |---|---|---|
 | `modo` | `sumar` | `sumar`: el juego saca los frontales y el mod agrega el resto. `reemplazar`: se silencia la radio del juego y el mod saca los 6 canales (se pierden el ducking y el volumen del juego). |
 | `mezcla` | `todos` | `todos`: el izquierdo va a los dos parlantes izquierdos de atrás y el derecho a los dos derechos (lo que mejor sonó en la app). `envolvente`: matriz mid ± side, como "Upmix matriz" de la app. |
-| `volumen` | 0.8 | Ganancia general del mod. |
+| `volumen` | 60 | Volumen del mod, de 0 a 100 (100 = nivel original de la radio). |
+| `dialogos` | 100 | Cuánto baja la música en los diálogos, en % de lo que baja el juego (0–200). |
 | `frontales`, `centro`, `lfe`, `laterales`, `traseros` | 1.0, 0.8, 0.0, 0.9, 0.9 | Ganancia por canal. `frontales` solo se usa en `reemplazar`. |
 | `retardo_ms` | 0 | Retardo extra de laterales y traseros (0–60). Con 0 no hay eco. Subilo solo si la música parece venir de atrás. |
 | `latencia_ms` | 13 | Audio que se junta antes de sonar (6–80). Cuanto más bajo, menos atraso. Si hay cortes, subilo. |
 | `tono_ms` | 400 | El pitido de prueba al abrir el puerto (0 = sin pitido). |
 | `mapa` | `0,1,2,3,4,5,6,7` | Canal lógico → índice físico, en el orden FL,FR,C,LFE,SL,SR,BL,BR (el de la app Surround Test). |
-| `exigir_radio` | 0 | 1 = capturar solo si `radio_mgr+0x1008` dice radio encendida (ese dato todavía no está confirmado). |
+| `exigir_radio` | 1 | 1 = capturar solo si el juego dice que la radio está encendida (`radio_mgr+0x1008`, confirmado con los logs). Con 0, la música puede volver sola con la radio apagada. |
 | `apagar` | 0 | 1 = apaga el mod en caliente. |
 
 ## Si algo falla
@@ -91,6 +107,7 @@ Mandá `estado.txt` y `surround.log`. Lo que más importa del estado:
   `0x8026xxxx`, el juego no dejó abrir un puerto más, y eso descarta este camino.
 - `[hook] ticks capturados` tiene que subir mientras manejás con la radio puesta. Si `de la emisora`
   sube pero `ticks` no, el wave player de la radio es de otro emisor.
+- `[volumen]`: si dice que el medidor no encontró nada, mandá también `mezcla.bin`.
 - `picos por indice`: qué canales físicos reciben señal.
 
 ## Compilar

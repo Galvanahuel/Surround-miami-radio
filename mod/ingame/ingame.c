@@ -88,6 +88,13 @@ rs_u64 hook(rs_u64 a, rs_u64 b, rs_u64 c, rs_u64 d, rs_u64 e, rs_u64 f) {
         const int busy = own && calls - LOAD(&st.owner_seen) < OWNER_STALE_CALLS;
         if (busy || !CAS(&st.owner, &own, a)) {
             st.foreign++;               /* otro emisor de la misma emisora: no lo tocamos */
+            /* sus buffers tampoco sirven para medir el volumen (duck.h): anotarlos */
+            for (rs_u32 k = 0; k < 2; ++k) {
+                const rs_u32 id = *(const u16 *)(self + 0x8 + 2 * k);
+                rs_u32 j = 0;
+                while (j < RS_FSRC && ((volatile rs_u32 *)st.fsrc)[j] != id) ++j;
+                if (j == RS_FSRC) ((volatile rs_u32 *)st.fsrc)[st.fsrc_n++ & (RS_FSRC - 1u)] = id;
+            }
             return r;
         }
         st.switches++;
@@ -106,6 +113,8 @@ rs_u64 hook(rs_u64 a, rs_u64 b, rs_u64 c, rs_u64 d, rs_u64 e, rs_u64 f) {
     if (id0 == 0xFFFF || id1 == 0xFFFF) return r;
     volatile float *b0 = (volatile float *)(pool + ((rs_u64)id0 << 10));
     volatile float *b1 = (volatile float *)(pool + ((rs_u64)id1 << 10));
+
+    st.src0 = id0, st.src1 = id1;
 
     /* copia del tick al anillo (el dueno se llama una vez por tick) */
     const rs_u32 w = st.wpos;
@@ -195,11 +204,18 @@ void rs_render(void) {
     if (d1 > RS_DLY - 1) d1 = RS_DLY - 1;
     const int replace = st.mode == RS_MODE_REEMPLAZAR;
     const int todos = st.mix == RS_MIX_TODOS;
-    const float m = st.master;
+    /* Volumen: el del menu por lo que bajo el juego la radio (dialogos, locutor). Se
+     * persigue por bloque (5,3 ms), baja en ~60 ms y sube en ~350 ms, y dentro del
+     * bloque va en rampa: nunca salta. Con el mod callado se pone directo. */
+    const float want = st.master * st.duck;
+    const float v0 = st.fade > 0.0f ? st.vol : want;
+    const float v1 = v0 + (want - v0) * (want < v0 ? 0.085f : 0.015f);
+    const float dv = (v1 - v0) / (float)RS_GRAIN;
+    float vol = v0;
     float g[RS_NCH];
     rs_u32 map[RS_NCH];
     for (rs_u32 k = 0; k < RS_NCH; ++k) {
-        g[k] = st.gain[k] * m;
+        g[k] = st.gain[k];
         map[k] = st.map[k] & 7u;
     }
     float pk[RS_NCH];
@@ -249,7 +265,8 @@ void rs_render(void) {
 
         float phys[RS_NCH];
         for (rs_u32 k = 0; k < RS_NCH; ++k) phys[k] = 0.0f;
-        for (rs_u32 k = 0; k < RS_NCH; ++k) phys[map[k]] += ch[k] * g[k];
+        for (rs_u32 k = 0; k < RS_NCH; ++k) phys[map[k]] += ch[k] * g[k] * vol;
+        vol += dv;
 
         /* tono de prueba al abrir el puerto: 440 Hz por el trasero izq. y despues el der. */
         if (st.chime_left) {
@@ -277,6 +294,7 @@ void rs_render(void) {
     st.rfrac = frac;
     st.last[0] = L0, st.last[1] = R0;
     st.fade = fade;
+    st.vol = v1;
     st.dly_w = dw;
     for (rs_u32 k = 0; k < RS_NCH; ++k) st.peak[k] = pk[k];
 }

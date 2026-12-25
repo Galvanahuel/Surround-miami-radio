@@ -134,6 +134,7 @@ static void setup(rs_u32 mode) {
     st.delay = 720;                  /* 15 ms */
     st.latency = 1024;
     st.master = 1.0f;
+    st.duck = 1.0f;
     for (int k = 0; k < 8; k++) st.gain[k] = 1.0f, st.map[k] = (rs_u32)k;
     st.active = 1;
     st.target = 31;
@@ -301,6 +302,31 @@ int main(void) {
     burst = 0;
     CHECK(st.over == 0 && st.under == 0, "rafagas: saltos %u, faltantes %u", st.over, st.under);
     printf("rafagas: anillo entre %u y %u frames\n", fill_min, fill_max);
+
+    /* 11. dialogo: con duck en 0.3 baja todo parejo y sin saltos entre muestras */
+    setup(RS_MODE_SUMAR);
+    st.chime_ms = 0;
+    dc = 1;
+    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    hook((rs_u64)(uintptr_t)wp2, 0, 0, 0, 0, 0);
+    CHECK(st.src0 == 3 && st.src1 == 4 && st.fsrc_n > 0, "buffers anotados: %u %u, ajenos %u", st.src0, st.src1, st.fsrc_n);
+    stop_after = 120;
+    thread_entry(0);
+    const float full = at(119, 0, RS_C);
+    st.quit = 0, st.duck = 0.3f, nsent = 0;
+    thread_entry(0);
+    {
+        float jump = 0;
+        for (int b = 61; b < 120; b++)
+            for (int i = 0; i < 256; i++) {
+                const float prev = i ? at(b, i - 1, RS_C) : at(b - 1, 255, RS_C);
+                jump = fmaxf(jump, fabsf(at(b, i, RS_C) - prev));
+            }
+        const float r = at(119, 0, RS_C) / full;
+        CHECK(fabsf(r - 0.3f) < 0.02f, "dialogo: quedo en %.3f del nivel", r);
+        CHECK(jump < 0.02f, "dialogo: salto de %.4f entre muestras", jump);
+    }
+    dc = 0;
 
     printf("%s (%d fallas)\n", fails ? "MAL" : "todo bien", fails);
     return fails != 0;

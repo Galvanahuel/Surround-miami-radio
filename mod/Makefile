@@ -48,15 +48,20 @@ endif
 
 CFLAGS := -Wall -g -O2
 
-$(ELF): main.c ingame_bin.h ingame/state.h ingame/boot_bin.h
-	$(CC) $(CFLAGS) -o $@ main.c
+$(ELF): main.c duck.h web.h ingame_bin.h ingame/state.h ingame/boot_bin.h
+	$(CC) $(CFLAGS) -o $@ main.c -lm
 
-test: build/host_test
+test: build/host_test build/duck_test
 	./build/host_test
+	./build/duck_test
 
 build/host_test: tests/host_test.c ingame/ingame.c ingame/state.h
 	mkdir -p build
 	$(HOSTCC) -O1 -Wall -Wextra -o $@ tests/host_test.c ingame/ingame.c -lm
+
+build/duck_test: tests/duck_test.c duck.h
+	mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -o $@ tests/duck_test.c -lm
 
 clean:
 	rm -rf build $(ELF) ingame_bin.h

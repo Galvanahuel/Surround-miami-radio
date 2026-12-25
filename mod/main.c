@@ -47,6 +47,7 @@
 #include "ingame/boot_bin.h"
 #include "ingame_bin.h"
 #include "web.h"
+#include "duck.h"
 
 #define BUILD      __DATE__ " " __TIME__
 #define TITLE      "PPSA38500"
@@ -55,6 +56,7 @@
 #define LOG_OLD    DIR_ "/surround.prev.log"
 #define CFG_       DIR_ "/config.txt"
 #define STATUS_    DIR_ "/estado.txt"
+#define MIXDUMP_   DIR_ "/mezcla.bin"
 #define LOCK_PORT  47995
 #define WEB_PORT   8080
 
@@ -68,7 +70,7 @@
 #define RVA_RADIO_MGR   0xDCEC6C0ull   // radio_mgr
 #define OFF_TUNED       0xF68u         // radio_mgr.tuned (puntero a la emisora)
 #define OFF_VEHICLE     0xF98u         // radio_mgr.vehicle
-#define OFF_RADIO_ON    0x1008u        // "radio encendida" (diag de radio305, sin firma)
+#define OFF_RADIO_ON    0x1008u        // radio encendida (diag de radio305; confirmado en consola el 24/12/2026)
 #define OFF_STATION_ID  0x8u           // emisora +0x8: u16 sound id
 #define OFF_WP_SOUND    0x34u          // wave_player.sound_id
 #define RVA_BSS_END     0xE7C54E8ull   // image.bss_end
@@ -157,20 +159,47 @@ static void sleep_s(double s) { usleep((useconds_t)(s * 1e6)); }
 static pid_t g_pid = -1;
 static uint64_t g_base;
 
+static int all_are(const uint8_t *p, uint8_t v, size_t n) {
+    for (size_t i = 0; i < n; i++) if (p[i] != v) return 0;
+    return 1;
+}
+
+// Un tramo dentro de una pagina. 1 = leido, 0 = la direccion no se puede leer,
+// -1 = mdbg no esta disponible.
+// OJO: mdbg_copyout del SDK devuelve 0 (exito) aunque no haya leido NADA, por ejemplo
+// cuando el juego ya murio (crt/mdbg.c: sale del bucle si res.len == 0). Asi el mod se
+// quedaba horas "mirando" un juego cerrado. Por eso se llena antes con un valor testigo.
+static int rd_page(uint64_t va, uint8_t *d, size_t k) {
+    memset(d, 0xA5, k);
+    if (mdbg_copyout(g_pid, va, d, k) != 0) return -1;
+    if (!all_are(d, 0xA5, k)) return 1;
+    memset(d, 0x5A, k);
+    if (mdbg_copyout(g_pid, va, d, k) != 0) return -1;
+    if (!all_are(d, 0x5A, k)) return 1;
+    memset(d, 0, k);
+    return 0;
+}
+
 // mdbg primero, despues el camino del SDK. Nunca un rango que cruce una pagina
-// de 4 KiB (radio305: el fallback del SDK se pasa del buffer si no).
-static int rd(uint64_t va, void *dst, size_t n) {
+// de 4 KiB (radio305: el fallback del SDK se pasa del buffer si no). El fallback
+// recorre las tablas de paginas del juego: solo si mdbg no anda, nunca porque la
+// direccion no exista (con el juego muriendo, eso puede colgar la consola).
+static int rd_ex(uint64_t va, void *dst, size_t n, int fallback) {
     uint8_t *d = dst;
     for (size_t off = 0; off < n;) {
         uint64_t a = va + off;
         size_t k = n - off, room = 4096 - (a & 4095);
         if (k > room) k = room;
-        if (mdbg_copyout(g_pid, a, d + off, k) != 0 && kernel_proc_copyout(g_pid, (intptr_t)a, d + off, k) != 0)
+        const int r = rd_page(a, d + off, k);
+        if (r == 0 || (r < 0 && (!fallback || kernel_proc_copyout(g_pid, (intptr_t)a, d + off, k) != 0))) {
+            memset(d + off, 0, n - off);
             return 0;
+        }
         off += k;
     }
     return 1;
 }
+static int rd(uint64_t va, void *dst, size_t n) { return rd_ex(va, dst, n, 1); }
 static int wr(uint64_t va, const void *src, size_t n) {
     const uint8_t *s = src;
     for (size_t off = 0; off < n;) {
@@ -201,21 +230,30 @@ static int title_of(pid_t pid, char *out) {
     return 0;
 }
 
+// El proceso del juego. Si hay mas de uno (el que se cayo puede tardar en irse), el
+// mas nuevo; los que estan saliendo no cuentan.
 static pid_t find_game(void) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t sz = 0;
     if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return -1;
+    sz += 16 * sizeof(struct kinfo_proc);   // por si nace algun proceso en el medio
     uint8_t *buf = malloc(sz);
     if (!buf) return -1;
     if (sysctl(mib, 4, buf, &sz, NULL, 0) != 0) { free(buf); return -1; }
     pid_t found = -1;
+    struct timeval best = {0, 0};
     for (size_t off = 0; off < sz;) {
         struct kinfo_proc *ki = (struct kinfo_proc *)(buf + off);
         if (ki->ki_structsize <= 0) break;
         off += ki->ki_structsize;
         if (ki->ki_pid <= 0 || strncmp(ki->ki_comm, "eboot.bin", 9)) continue;
         char tid[16];
-        if (title_of(ki->ki_pid, tid) && !strcmp(tid, TITLE)) { found = ki->ki_pid; break; }
+        if (ki->ki_stat == 5 /* SZOMB */ || (ki->ki_flag & 0x2000 /* P_WEXIT */)) continue;
+        if (!title_of(ki->ki_pid, tid) || strcmp(tid, TITLE)) continue;
+        const struct timeval t = ki->ki_start;
+        const int newer = t.tv_sec != best.tv_sec ? t.tv_sec > best.tv_sec
+                        : t.tv_usec != best.tv_usec ? t.tv_usec > best.tv_usec : ki->ki_pid > found;
+        if (found < 0 || newer) found = ki->ki_pid, best = t;
     }
     free(buf);
     return found;
@@ -233,11 +271,15 @@ static const char *const k_libaudio[] = {"libSceAudioOut.sprx", NULL};
 
 // ------------------------------------------------------------------- config
 
-#define CFG_VERSION 2   // sube cuando cambian los valores por defecto: la config vieja se reescribe
+#define CFG_VERSION 3   // sube cuando cambian los valores por defecto: la config vieja se reescribe
+
+#define VOL_DEFAULT 60  // el volumen predeterminado del mod
 
 struct cfg {
     uint32_t mode, mix, chime_ms, delay_ms, latency_ms, need_radio_on, off;
-    float master, gain[RS_NCH];
+    uint32_t volume;       // 0..100, el numero del menu
+    uint32_t dialog;       // 0..200 %: cuanto bajar con los dialogos (100 = igual que el juego)
+    float gain[RS_NCH];
     uint32_t map[RS_NCH];
 };
 static struct cfg g_cfg;
@@ -248,10 +290,15 @@ static void cfg_defaults(struct cfg *c) {
     c->mode = RS_MODE_SUMAR;
     c->mix = RS_MIX_TODOS;          // el que mejor sono en la app
     c->chime_ms = 400, c->delay_ms = 0, c->latency_ms = 13;
-    c->master = 0.8f;
+    c->volume = VOL_DEFAULT, c->dialog = 100;
+    c->need_radio_on = 1;
     const float g[RS_NCH] = {1.0f, 1.0f, 0.8f, 0.0f, 0.9f, 0.9f, 0.9f, 0.9f};
     for (unsigned k = 0; k < RS_NCH; k++) c->gain[k] = g[k], c->map[k] = k;
 }
+
+// De 0..100 a ganancia. Cuadratica, como un control de volumen comun: 100 = la radio
+// tal cual la da el juego, 60 = -9 dB, 50 = -12 dB, 25 = -24 dB.
+static float vol_gain(uint32_t v) { return (float)v * (float)v / 10000.0f; }
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -260,7 +307,8 @@ static int cfg_set(struct cfg *c, const char *k, const char *v) {
     float f = (float)atof(v);
     if (!strcmp(k, "modo")) c->mode = !strncasecmp(v, "reemplazar", 10) ? RS_MODE_REEMPLAZAR : RS_MODE_SUMAR;
     else if (!strcmp(k, "mezcla")) c->mix = !strncasecmp(v, "envolvente", 10) ? RS_MIX_ENVOLVENTE : RS_MIX_TODOS;
-    else if (!strcmp(k, "volumen")) c->master = clampf(f, 0, 2);
+    else if (!strcmp(k, "volumen")) c->volume = (uint32_t)(clampf(f, 0, 100) + 0.5f);
+    else if (!strcmp(k, "dialogos")) c->dialog = (uint32_t)clampf(f, 0, 200);
     else if (!strcmp(k, "frontales")) c->gain[RS_FL] = c->gain[RS_FR] = clampf(f, 0, 2);
     else if (!strcmp(k, "centro")) c->gain[RS_C] = clampf(f, 0, 2);
     else if (!strcmp(k, "lfe")) c->gain[RS_LFE] = clampf(f, 0, 2);
@@ -303,10 +351,10 @@ static int cfg_parse(struct cfg *c, char *text) {
 
 static void cfg_log(const char *why) {
     const struct cfg *c = &g_cfg;
-    L("config (%s): modo %s, mezcla %s, volumen %.2f, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
+    L("config (%s): modo %s, mezcla %s, volumen %u, dialogos %u%%, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
       "retardo %u ms, latencia %u ms, tono %u ms, mapa %u%u%u%u%u%u%u%u, exigir_radio %u, apagar %u",
       why, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar", c->mix == RS_MIX_TODOS ? "todos" : "envolvente",
-      c->master, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
+      c->volume, c->dialog, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
       c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2], c->map[3], c->map[4], c->map[5],
       c->map[6], c->map[7], c->need_radio_on, c->off);
 }
@@ -327,7 +375,14 @@ static void cfg_save(void) {
         "# todos: L y R tal cual en los traseros. envolvente: mid +- side (mas abierto).\n"
         "mezcla=%s\n"
         "\n"
-        "volumen=%.2f\nfrontales=%.2f\ncentro=%.2f\nlfe=%.2f\nlaterales=%.2f\ntraseros=%.2f\n"
+        "# Volumen general del mod, de 0 a 100.\n"
+        "volumen=%u\n"
+        "# Cuanto bajar cuando el juego baja la radio (dialogos, locutor), en %%:\n"
+        "# 0 = nada, 100 = lo mismo que el juego, 200 = el doble.\n"
+        "dialogos=%u\n"
+        "\n"
+        "# Ganancia por grupo de parlantes, de 0 a 2.\n"
+        "frontales=%.2f\ncentro=%.2f\nlfe=%.2f\nlaterales=%.2f\ntraseros=%.2f\n"
         "\n"
         "# Retardo extra de los traseros (0 = ninguno). Si se oye eco, bajalo.\n"
         "retardo_ms=%u\n"
@@ -340,14 +395,14 @@ static void cfg_save(void) {
         "# Canal logico -> indice fisico. Orden: FL,FR,C,LFE,SL,SR,BL,BR\n"
         "mapa=%u,%u,%u,%u,%u,%u,%u,%u\n"
         "\n"
-        "# 1 = solo con la radio encendida segun radio_mgr+0x1008 (dato sin confirmar).\n"
+        "# 1 = sonar solo con la radio encendida (con 0 suena sola al rato de apagarla).\n"
         "exigir_radio=%u\n"
         "# 1 = apagar el mod (el juego vuelve a sonar normal).\n"
         "apagar=%u\n",
         CFG_VERSION, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
-        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->master, c->gain[RS_FL], c->gain[RS_C], c->gain[RS_LFE],
-        c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
-        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->need_radio_on, c->off);
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dialog, c->gain[RS_FL], c->gain[RS_C],
+        c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0],
+        c->map[1], c->map[2], c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->need_radio_on, c->off);
     int fd = open(CFG_ ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) { L("config: no se pudo escribir (%d)", errno); return; }
     write(fd, b, (size_t)n);
@@ -383,11 +438,14 @@ static int cfg_load(void) {
         close(fd);
     }
     if (ver < CFG_VERSION) {
-        // Config de una version anterior: valores por defecto nuevos (menos atraso,
-        // mezcla "todos"); se conservan volumen, ganancias y mapa.
+        // Config de una version anterior. El volumen cambio de escala (0..100) y la radio
+        // encendida paso a ser obligatoria: esos dos toman el valor nuevo. De la v2 se
+        // conserva todo lo demas; de la v1, el modo, las ganancias y el mapa.
         struct cfg d;
         cfg_defaults(&d);
-        d.mode = c.mode, d.master = c.master, d.off = c.off, d.need_radio_on = c.need_radio_on;
+        d.mode = c.mode, d.off = c.off;
+        if (ver == 2)
+            d.mix = c.mix, d.delay_ms = c.delay_ms, d.latency_ms = c.latency_ms, d.chime_ms = c.chime_ms;
         memcpy(d.gain, c.gain, sizeof d.gain);
         memcpy(d.map, c.map, sizeof d.map);
         g_cfg = d;
@@ -404,6 +462,7 @@ static int cfg_load(void) {
 
 #define SVA(field) (g_block + RS_OFF_STATE + offsetof(struct rs_state, field))
 
+static void idle_s(double secs);
 static uint64_t g_block;      // VA de nuestro bloque en el juego (0 = sin instalar)
 
 static uint64_t block_for(int i) {
@@ -523,7 +582,7 @@ static void cfg_to_state(struct rs_state *s, const struct cfg *c) {
     s->delay = c->delay_ms * 48u;
     s->latency = c->latency_ms * 48u;
     s->need_radio_on = c->need_radio_on;
-    s->master = c->master;
+    s->master = vol_gain(c->volume);
     memcpy(s->gain, c->gain, sizeof s->gain);
     memcpy(s->map, c->map, sizeof s->map);
 }
@@ -643,6 +702,7 @@ static int install(void) {
     s.version = RS_VERSION;
     s.target = 0xFFFF;
     cfg_to_state(&s, &g_cfg);
+    s.duck = 1.0f;
 
     uint8_t *back = malloc(sizeof kIngame);
     struct rs_state chk;
@@ -690,6 +750,160 @@ static int install(void) {
     return 1;
 }
 
+// ----------------------------------------------- volumen de la radio en el juego
+// Ver duck.h. Aca solo se copia memoria del juego (nunca se escribe en el pool).
+
+static duck_t g_duck;
+static uint64_t g_pool;          // pool de buffers del mezclador
+static int g_nbuf;               // cuantos buffers se pueden leer
+static int g_sweep, g_sweeps;    // por donde va el barrido y cuantos van
+static uint32_t g_duck_w;        // wpos de la ultima medicion
+static float g_duck_sent = 1.0f, g_duck_now = 1.0f;
+static double g_duck_t0;         // desde cuando se busca sin encontrar
+static int g_duck_low, g_dumped;
+
+#define DK_NT 6                  // ticks de la radio que se comparan como maximo
+
+static void renew_lease(void) {
+    uint32_t calls = 0;
+    if (!rd(SVA(calls), &calls, 4)) return;
+    const uint32_t lease = calls + LEASE_CALLS;
+    wr(SVA(lease), &lease, 4);
+}
+
+static void duck_begin(void) {   // juego nuevo
+    duck_reset(&g_duck);
+    const float one = 1.0f;
+    wr(SVA(duck), &one, 4);
+    g_pool = 0, g_nbuf = 0, g_sweep = 0, g_sweeps = 0, g_duck_w = 0, g_duck_t0 = 0, g_duck_low = 0;
+    g_duck_sent = g_duck_now = 1.0f;
+}
+
+static void duck_push(float v) {
+    g_duck_now = v;
+    const float dif = v - g_duck_sent;
+    if (dif < 0.01f && dif > -0.01f && !(v == 1.0f && g_duck_sent != 1.0f)) return;
+    if (wr(SVA(duck), &v, 4)) g_duck_sent = v;
+}
+
+// Los `nt` ultimos ticks del anillo que terminan en el frame w.
+static int read_ticks(uint32_t w, int nt, float *out) {
+    for (int k = 0; k < nt; k++) {
+        const uint32_t f = (w - (uint32_t)(nt - k) * RS_GRAIN) & (RS_RING - 1);
+        if (!rd(g_block + RS_OFF_RING + (uint64_t)f * 8, out + k * 2 * DK_N, 2 * DK_N * sizeof(float))) return 0;
+    }
+    return 1;
+}
+
+// Tres fotos del pool y del anillo, para estudiarlas en la PC si la medicion no
+// encuentra la radio. Una sola vez por carga.
+static void duck_dump(void) {
+    static uint8_t page[4096];
+    int fd = open(MIXDUMP_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    for (int shot = 0; shot < 3; shot++) {
+        uint32_t h[8] = {0x584D5352 /* RSMX */, 1, (uint32_t)g_nbuf, 0, 0, 0, 0, 0};
+        const off_t at = lseek(fd, 0, SEEK_CUR);
+        rd(SVA(wpos), &h[3], 4);
+        rd(SVA(src0), &h[5], 8);
+        write(fd, h, sizeof h);
+        for (int i = 0; i + 4 <= g_nbuf; i += 4) {
+            uint32_t w = 0;
+            if (i % 128 == 0) renew_lease();   // que no se corte la musica mientras tanto
+            rd(SVA(wpos), &w, 4);
+            rd_ex(g_pool + (uint64_t)i * 1024, page, sizeof page, 0);
+            write(fd, &w, 4);
+            write(fd, page, sizeof page);
+        }
+        rd(SVA(wpos), &h[4], 4);
+        for (uint32_t o = 0; o < RS_RING * 8; o += sizeof page) {
+            rd(g_block + RS_OFF_RING + o, page, sizeof page);
+            write(fd, page, sizeof page);
+        }
+        const off_t end = lseek(fd, 0, SEEK_CUR);
+        lseek(fd, at, SEEK_SET);
+        write(fd, h, sizeof h);
+        lseek(fd, end, SEEK_SET);
+        idle_s(0.4);
+    }
+    close(fd);
+    L("medidor: guarde fotos de la mezcla en %s", MIXDUMP_);
+}
+
+// Una medicion. Se llama cada ~10 ms mientras suena la radio.
+static void duck_poll(void) {
+    static float sweep[32 * DK_N], cand[DK_TRACK * DK_N], ticks[DK_NT * 2 * DK_N];
+    uint32_t w0 = 0, w1 = 0;
+    if (!rd(SVA(wpos), &w0, 4) || w0 == g_duck_w || w0 < DK_NT * RS_GRAIN) return;   // sin tick nuevo
+    g_duck_w = w0;
+    uint64_t mx = 0, pool = 0;
+    if (!rd64(g_base + RVA_MIXER, &mx) || !mx || !rd64(mx + OFF_MIXER_POOL, &pool) || !pool) return;
+    if (pool != g_pool) {
+        duck_begin();
+        g_pool = pool, g_nbuf = DK_MAXBUF, g_duck_w = w0;
+    }
+    int ids[DK_TRACK];
+    const int n = g_duck.n;
+    memcpy(ids, g_duck.id, sizeof ids);
+    for (int i = 0; i < n; i++)
+        if (!rd_ex(pool + (uint64_t)ids[i] * 1024, cand + i * DK_N, 1024, 0)) return;
+    // Buscando, 32 buffers por vez; ya encontrados, de a 8 para no gastar.
+    int cnt = n ? 8 : 32;
+    const int at = g_sweep;
+    if (at + cnt > g_nbuf) cnt = g_nbuf - at;
+    if (cnt > 0 && !rd_ex(pool + (uint64_t)at * 1024, sweep, (size_t)cnt * 1024, 0)) {
+        L("medidor: el pool del mezclador llega hasta el buffer %d", at);
+        g_nbuf = at, cnt = 0;
+    }
+    if (!rd(SVA(wpos), &w1, 4) || w1 - w0 > 3 * RS_GRAIN) return;   // tardo demasiado: no se sabe de que tick es
+    const int nt = 3 + (int)((w1 - w0) / RS_GRAIN);
+    if (!read_ticks(w1, nt, ticks)) return;
+    if (n) duck_track(&g_duck, cand, ticks, nt);
+    if (cnt > 0) duck_sweep(&g_duck, at, cnt, sweep, ticks, nt);
+    g_sweep = at + (cnt > 0 ? cnt : 32);
+    if (g_sweep >= g_nbuf) {
+        g_sweep = 0, g_sweeps++;
+        uint32_t src[2 + RS_FSRC];
+        int is[2 + RS_FSRC];
+        rd(SVA(src0), src, sizeof src);      // src0, src1 y fsrc van seguidos
+        for (unsigned i = 0; i < 2 + RS_FSRC; i++) is[i] = (int)src[i];
+        if (duck_pick(&g_duck, g_nbuf, is, 2 + RS_FSRC)) {
+            char b[400];
+            int bn = 0;
+            for (int i = 0; i < g_duck.n && bn < (int)sizeof b - 40; i++)
+                bn += snprintf(b + bn, sizeof b - (size_t)bn, " %d(nivel %.2f, parecido %.2f)", g_duck.id[i],
+                               g_duck.lvl[g_duck.id[i]], g_duck.coh[g_duck.id[i]]);
+            L("medidor: la radio con su volumen esta en %d de %d buffers:%s", g_duck.n, g_nbuf, b);
+        }
+    }
+    const float out = duck_out(&g_duck, (float)g_cfg.dialog / 100.0f);
+    if (!g_duck_low && out < 0.7f) {
+        g_duck_low = 1;
+        L("medidor: el juego bajo la radio (nivel %.3f de %.3f): bajo los parlantes a %.0f%%", g_duck.level, g_duck.ref,
+          out * 100);
+    } else if (g_duck_low && out > 0.95f) {
+        g_duck_low = 0;
+        L("medidor: la radio volvio a su volumen (nivel %.3f)", g_duck.level);
+    }
+    duck_push(out);
+
+    if (g_duck.n) g_duck_t0 = 0;
+    else if (g_duck_t0 <= 0) g_duck_t0 = now_s();
+    else if (!g_dumped && g_nbuf > 0 && now_s() - g_duck_t0 > 60) {
+        g_dumped = 1;
+        char b[400];
+        int bn = 0;
+        for (int i = 0; i < g_nbuf && bn < (int)sizeof b - 40; i++)
+            if (g_duck.coh[i] > 0.08f)
+                bn += snprintf(b + bn, sizeof b - (size_t)bn, " %d(%.2f, %.2f%s)", i, g_duck.lvl[i], g_duck.coh[i],
+                               g_duck.copy[i] ? ", copia" : "");
+        b[bn] = 0;
+        L("medidor: no encuentro la radio en la mezcla despues de %d barridos de %d buffers; los mas parecidos:%s",
+          g_sweeps, g_nbuf, b);
+        duck_dump();
+    }
+}
+
 // ------------------------------------------------------------ vigilancia
 
 static const char *thr_name(uint32_t f) {
@@ -697,7 +911,7 @@ static const char *thr_name(uint32_t f) {
 }
 
 static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, uint32_t sound) {
-    char b[2048];
+    char b[3072];
     int n = snprintf(b, sizeof b,
                      "radio-surround (%s), pid del juego %d, bloque %#lx\n"
                      "\n[juego]\n  vehiculo %#lx, radio %u, emisora sintonizada %u, activo %u\n"
@@ -706,12 +920,15 @@ static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, ui
                      "\n[hilo]\n  %s (rc %d), sceAudioOutInit %#x, sceAudioOutOpen %#x, vivo %u\n"
                      "  bloques %u, fallos %u (ultimo rc %#x), sonando %u, arranques %u, faltantes %u, saltos %u\n"
                      "  anillo %d frames\n"
-                     "  picos por indice: 0=%.3f 1=%.3f 2=%.3f 3=%.3f 4=%.3f 5=%.3f 6=%.3f 7=%.3f\n",
+                     "\n[volumen]\n  menu %u de 100, la radio en el juego al %.0f%% (nivel %.3f, normal %.3f), aplicado %.3f\n"
+                     "  medidor: %d buffers elegidos, %d legibles, %d barridos, %u mediciones\n"
+                     "\n[salida]\n  picos por indice: 0=%.3f 1=%.3f 2=%.3f 3=%.3f 4=%.3f 5=%.3f 6=%.3f 7=%.3f\n",
                      BUILD, (int)g_pid, g_block, veh, on, sound, s->active, s->calls, s->hits, s->ticks, s->foreign,
                      s->switches, s->nch_seen, s->peak_in, s->zeroed, thr_name(s->thr_flag), s->thr_rc,
                      (unsigned)s->init_rc, (unsigned)s->open_rc, s->running, s->blocks, s->out_err,
                      (unsigned)s->last_out_rc, s->playing, s->primes, s->under, s->over, (int)(s->wpos - s->rpos),
-                     s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
+                     g_cfg.volume, g_duck_now * 100, g_duck.level, g_duck.ref, s->vol, g_duck.n, g_nbuf, g_sweeps,
+                     g_duck.measures, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
     int fd = open(STATUS_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) { write(fd, b, n); close(fd); }
 }
@@ -722,7 +939,7 @@ static const char *g_phase = "esperando GTA VI";
 static struct rs_state g_snap;          // ultima lectura del estado en el juego
 static int g_snap_ok;
 static uint64_t g_veh;
-static uint32_t g_sound = 0xFFFF, g_active;
+static uint32_t g_sound = 0xFFFF, g_active, g_on;
 static int g_srv = -1;
 
 static void http_start(void) {
@@ -804,17 +1021,18 @@ static int state_json(char *j, size_t cap) {
     const float fill_ms = ok ? (float)(int)(s->wpos - s->rpos) / 48.0f : 0.0f;
     return snprintf(j, cap,
         "{\"build\":\"%s\",\"fase\":\"%s\",\"instalado\":%d,"
-        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%.2f,\"frontales\":%.2f,\"centro\":%.2f,"
+        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%u,\"dialogos\":%u,\"frontales\":%.2f,\"centro\":%.2f,"
         "\"lfe\":%.2f,\"laterales\":%.2f,\"traseros\":%.2f,\"retardo_ms\":%u,\"latencia_ms\":%u,\"tono_ms\":%u,"
         "\"mapa\":[%u,%u,%u,%u,%u,%u,%u,%u],\"apagar\":%u},"
-        "\"juego\":{\"vehiculo\":%d,\"emisora\":%u,\"activo\":%u},"
+        "\"juego\":{\"vehiculo\":%d,\"radio\":%u,\"nivel\":%.0f,\"medidor\":%d,\"emisora\":%u,\"activo\":%u},"
         "\"hilo\":{\"puerto\":\"%s\",\"abierto\":%d,\"bloques\":%u,\"faltantes\":%u,\"saltos\":%u,"
         "\"anillo_ms\":%.1f,\"velocidad\":%.4f},"
         "\"radio\":%.3f,\"picos\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}",
         BUILD, g_phase, ok, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
-        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->master, c->gain[RS_FL], c->gain[RS_C], c->gain[RS_LFE],
-        c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
-        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->off, g_veh != 0, g_sound, g_active, port,
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dialog, c->gain[RS_FL], c->gain[RS_C],
+        c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
+        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->off, g_veh != 0, g_on, g_duck_now * 100, g_duck.n,
+        g_sound, g_active, port,
         ok && s->open_rc > 0, ok ? s->blocks : 0, ok ? s->under : 0, ok ? s->over : 0, fill_ms,
         ok ? s->step : 1.0f, ok ? s->peak_in : 0.0f, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4],
         s->peak[5], s->peak[6], s->peak[7]);
@@ -914,15 +1132,29 @@ static void watch(void) {
     prev.thr_flag = 0xFFFFFFFF;
     uint32_t last_target = 0xFFFFFFFF, last_active = 0xFFFFFFFF, last_on = 0xFFFFFFFF;
     double next_status = 0, next_cfg = 0, next_line = now_s() + 5;
-    int notified = 0, fails = 0;
+    int notified = 0, fails = 0, gone = 0, frozen = 0;
+    double next_proc = 0, next_poll = 0, moved = now_s();
+    uint32_t mov_calls = 0, mov_blocks = 0;
+    duck_begin();
     for (;;) {
+        // Sigue vivo este juego? Se cerro, se cayo o ya hay uno nuevo: volver a empezar.
+        if (now_s() >= next_proc) {
+            next_proc = now_s() + 1;
+            const pid_t p = find_game();
+            if (p == g_pid) gone = 0;
+            else if (++gone >= 2) {
+                if (p > 0) L("hay otro proceso del juego (pid %d): dejo el %d", (int)p, (int)g_pid);
+                return;
+            }
+        }
         // estado del juego, leido con mdbg (no puede tirar abajo el juego)
         uint64_t mgr = 0, veh = 0, stn = 0;
         uint8_t on = 0;
         uint16_t sound = 0xFFFF;
         int ok = rd64(g_base + RVA_RADIO_MGR, &mgr);
         if (!ok) {
-            if (++fails > 25) return;   // medio segundo sin poder leer: el juego se cerro
+            if (++fails > 50) return;   // un segundo sin poder leer: el juego se cerro
+            http_poll();
             usleep(20000);
             continue;
         }
@@ -939,12 +1171,13 @@ static void watch(void) {
         if (active != last_active) wr(SVA(active), &active, 4);
         if (target != last_target || active != last_active || on != last_on)
             L("vehiculo %#lx, radio %u, emisora %u -> %s", veh, on, target, active ? "capturando" : "en espera");
+        if (active && (!last_active || target != last_target || veh != g_veh)) duck_relearn(&g_duck);
+        if (!active && last_active) duck_push(1.0f), g_duck_low = 0;
         last_target = target, last_active = active, last_on = on;
-        g_veh = veh, g_sound = target, g_active = active;
-        uint32_t calls = 0;
-        rd(SVA(calls), &calls, 4);
-        const uint32_t lease = calls + LEASE_CALLS;
-        wr(SVA(lease), &lease, 4);
+        g_veh = veh, g_sound = target, g_active = active, g_on = on;
+        if (active && g_cfg.mode == RS_MODE_SUMAR && g_cfg.dialog) duck_poll();
+        else if (g_duck_now != 1.0f) duck_push(1.0f);
+        renew_lease();
 
         const double t = now_s();
         if (t >= next_cfg) {
@@ -967,18 +1200,25 @@ static void watch(void) {
                     notify("Radio surround: no se pudo abrir el audio (ver surround.log)");
                     notified = 1;
                 }
-                if (t >= next_line) {
+                if (s.calls != mov_calls || s.blocks != mov_blocks) {
+                    mov_calls = s.calls, mov_blocks = s.blocks, moved = t;
+                    if (frozen) frozen = 0, g_phase = "instalado", L("el juego volvio a moverse");
+                } else if (!frozen && t - moved > 5) {
+                    frozen = 1, g_phase = "el juego esta detenido (consola en reposo o juego cerrandose)";
+                    L("el juego no se mueve hace 5 s (en reposo o cerrandose)");
+                }
+                if (t >= next_line && !frozen) {
                     next_line = t + 10;
                     L("hook %u llamadas, %u de la emisora, %u ticks | hilo %u bloques, %u fallos, %u faltantes, "
-                      "%u saltos, anillo %d | picos radio %.2f C %.2f SL %.2f SR %.2f",
+                      "%u saltos, anillo %d | volumen %.0f%% del normal (%d buffers) | picos radio %.2f C %.2f SL %.2f SR %.2f",
                       s.calls, s.hits, s.ticks, s.blocks, s.out_err, s.under, s.over, (int)(s.wpos - s.rpos),
-                      s.peak_in, s.peak[s.map[RS_C] & 7], s.peak[s.map[RS_SL] & 7], s.peak[s.map[RS_SR] & 7]);
+                      g_duck_now * 100, g_duck.n, s.peak_in, s.peak[s.map[RS_C] & 7], s.peak[s.map[RS_SL] & 7], s.peak[s.map[RS_SR] & 7]);
                 }
                 prev = s;
             }
         }
-        http_poll();
-        usleep(20000);
+        if (t >= next_poll) next_poll = t + 0.02, http_poll();
+        usleep(active ? 8000 : 20000);   // sonando, mas seguido: el medidor necesita ~100 lecturas por segundo
     }
 }
 
@@ -1027,7 +1267,7 @@ int main(void) {
 
     for (;;) {
         g_phase = "esperando GTA VI";
-        g_snap_ok = 0, g_veh = 0, g_sound = 0xFFFF, g_active = 0;
+        g_snap_ok = 0, g_veh = 0, g_sound = 0xFFFF, g_active = 0, g_on = 0;
         g_pid = find_game();
         if (g_pid <= 0) { idle_s(2); continue; }
         g_phase = "cargando el juego";
@@ -1069,7 +1309,8 @@ int main(void) {
             notify("Radio surround instalado en el juego");
             g_phase = "instalado";
             watch();
-            L("el juego se cerro");
+            L("el juego se cerro: espero a que lo abras de nuevo");
+            notify("Radio surround: el juego se cerro. Al abrirlo de nuevo, el mod se activa solo");
         } else {
             L("no se instalo (%d): espero a que se cierre el juego", r);
             g_phase = r < 0 ? "reinicia el juego (hay otra version del mod adentro)" : "no se pudo instalar (ver log)";

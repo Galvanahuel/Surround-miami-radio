@@ -28,6 +28,7 @@
 #define RS_RING        8192u         /* frames del anillo de captura (170 ms), potencia de 2 */
 #define RS_DLY         4096u         /* frames de la linea de retardo (85 ms), potencia de 2 */
 #define RS_NCH         8u
+#define RS_FSRC        8u            /* buffers de otros emisores que se recuerdan */
 
 /* Canales logicos (mismo orden que la app Surround Test y que el puerto 8CH) */
 enum { RS_FL, RS_FR, RS_C, RS_LFE, RS_SL, RS_SR, RS_BL, RS_BR };
@@ -82,6 +83,7 @@ struct rs_state {
     rs_u32 target;         /* el payload: sound id sintonizado (0xFFFF = ninguno) */
     rs_u32 lease;          /* el payload: capturar mientras calls < lease (se renueva cada 20 ms) */
     float  master;
+    float  duck;           /* 0..1: cuanto bajo el juego la radio (lo mide el payload, duck.h) */
     float  gain[RS_NCH];   /* por canal logico */
     rs_u32 map[RS_NCH];    /* canal logico -> indice fisico del puerto */
 
@@ -91,6 +93,9 @@ struct rs_state {
     rs_u64 owner;          /* wave player que es "la radio" (uno solo) */
     rs_u32 nch_seen;       /* canales (wp+0x78) del dueno */
     rs_u32 wpos;           /* frames escritos al anillo */
+    rs_u32 src0, src1;     /* buffers del pool donde el dueno deja L y R (sin volumen) */
+    rs_u32 fsrc[RS_FSRC];  /* idem, los de los otros emisores de la misma emisora (ultimos) */
+    rs_u32 fsrc_n;
     rs_u32 zeroed;         /* ticks en que silenciamos la radio del juego (modo reemplazar) */
 
     /* ---- el hilo de salida ---- */
@@ -110,6 +115,7 @@ struct rs_state {
     float  step;           /* velocidad de lectura actual (1 = normal) */
     float  integ;          /* parte integral del control de velocidad */
     float  fade;           /* 0..1 */
+    float  vol;            /* volumen aplicado (persigue a master*duck sin saltos) */
     float  last[RS_NCH];   /* ultimo frame enviado (para el fundido al cortarse) */
     float  peak[RS_NCH];   /* pico del ultimo segundo por indice fisico */
     float  peak_in;        /* pico de la captura en el ultimo segundo */
@@ -118,7 +124,7 @@ struct rs_state {
     rs_u32 chime_left;
 };
 
-#define RS_VERSION 2u
+#define RS_VERSION 3u
 #define RS_TAG "RSURBLK1"
 
 #endif

@@ -4,8 +4,6 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 
 ## Pendientes
 
-- [ ] Investigar la forma en la que se crean los mods para gta 6 de ps5
-- [ ] Investigar viabilidad de solo convertir las canciones, no todo el audio
 - [ ] Medir cuanto vale n = u16 en wp+0x78 del wave player de la radio (decide el proyecto)
 - [ ] Crear repo en GitHub y empujar para que Actions compile el .elf
 - [ ] Copiar radio-diag.elf al USB y cargarlo con PLDMGR antes de abrir el juego
@@ -75,5 +73,16 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] App 0.5: confirmar que el escaner encuentra la musica sola (carpeta de datos y USB)
 - [ ] App 0.5: probar agregar y quitar carpetas del USB en la pagina Carpetas
 - [ ] App 0.5: si el escaner no responde, cargar music-scan.elf con PLDMGR y mandar status.txt
+- [ ] Controlar volumen de la radio
+- [ ] Arreglar radio encendiendose sola/error de deteccion de radio apagada
+- [ ] Disminuir volumen cuando habla presentador/compañero en vehiculo.
+- [ ] Mod v3: reiniciar la consola, cargar el elf nuevo y elegir el volumen en el menu (anotar el numero)
+- [ ] Mod v3: cerrar y reabrir el juego sin tocar PLDMGR y confirmar que el mod vuelve solo
+- [ ] Mod v3: apagar la radio y manejar unos minutos para confirmar que no se enciende sola
+- [ ] Mod v3: confirmar que la musica baja cuando habla un acompanante o el locutor
+- [ ] Mod v3: si no baja con los dialogos, mandar surround.log, estado.txt y mezcla.bin
 
 ## Completadas
+
+- [x] Investigar viabilidad de solo convertir las canciones, no todo el audio
+- [x] Investigar la forma en la que se crean los mods para gta 6 de ps5
