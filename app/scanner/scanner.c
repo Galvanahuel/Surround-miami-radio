@@ -10,6 +10,7 @@
  *       /data/surround-test/escaneo-pedido.txt   numero de pedido de la app (opcional)
  * Deja  /data/surround-test/biblioteca.txt       las pistas, una ruta por linea
  *       /data/surround-test/disponibles.txt      USB y discos conectados y sus carpetas
+ *       /data/surround-test/escaneo.txt          registro: cada carpeta vista o salteada
  *
  * No escribe nada en la salida estandar: con el cargador de ps5-payload-dev
  * es el socket de la app, que ya se cerro.
@@ -24,6 +25,7 @@
 #include "walk.h"
 
 #define DIR_DATA   "/data/surround-test"
+#define APP_ID     "PPSA99515"
 #define MAX_TRACKS 2000
 #define MAX_ROOTS  64
 
@@ -92,14 +94,24 @@ static int finish(FILE *f, const char *tmp, const char *path) {
     return 0;
 }
 
-typedef struct { FILE *f; int n; } out_t;
+typedef struct { FILE *f, *log; int n, lines; } out_t;
+static char g_seen[MAX_TRACKS][WALK_PATH];   /* una carpeta elegida puede estar dentro de otra */
 
 static void on_track(void *ctx, const char *path) {
     out_t *o = ctx;
     if (o->n >= MAX_TRACKS) return;
     if (strchr(path, '\n') || strchr(path, '\r')) return;
+    for (int i = 0; i < o->n; i++) if (!strcasecmp(g_seen[i], path)) return;
+    snprintf(g_seen[o->n], WALK_PATH, "%s", path);
     fprintf(o->f, "%s\n", path);
     o->n++;
+}
+
+static void on_note(void *ctx, const char *what, const char *path, int music, int other, const char *ex) {
+    out_t *o = ctx;
+    if (!o->log || o->lines++ >= 3000) return;
+    fprintf(o->log, "%-16s %4d musica %5d otros  %s%s%s%s\n", what, music, other, path,
+            *ex ? "   (ej. " : "", ex, *ex ? ")" : "");
 }
 
 static void on_dir(void *ctx, const char *path) {
@@ -133,13 +145,27 @@ int main(void) {
         notify("Surround Test: el escaner no pudo escribir en " DIR_DATA " (%d)", errno);
         return 1;
     }
-    out_t o = { f, 0 };
-    walk_t w = { on_track, &o, 0, 0, 0, 0, time(NULL) };
+    out_t o = { f, open_tmp(DIR_DATA "/escaneo.tmp"), 0, 0 };
+    walk_t w = { on_track, &o, 0, 0, 0, 0, time(NULL), on_note };
     fprintf(f, "#surround-test-biblioteca 1\n#pedido %ld\n", pedido);
     for (int i = 0; i < g_nroots; i++) {
-        int before = o.n;
+        if (o.log) fprintf(o.log, "\n== %s\n", g_roots[i]);
         int r = walk_root(&w, g_roots[i]);
-        fprintf(f, "#carpeta %d %s\n", r < 0 ? -1 : o.n - before, g_roots[i]);
+        fprintf(f, "#carpeta %d %s\n", r, g_roots[i]);
+    }
+    /* La carpeta music de la propia app, este donde este instalada. */
+    if (o.log) fprintf(o.log, "\n== carpeta music de la app\n");
+    for (int i = -1; i < (int)(sizeof k_walk_roots / sizeof k_walk_roots[0]); i++)
+        for (int k = 0; k < 2; k++) {
+            char p[WALK_PATH];
+            struct stat st;
+            if (i < 0 && k) continue;
+            snprintf(p, sizeof p, "%s%s/" APP_ID "/music", i < 0 ? "/data" : k_walk_roots[i], i < 0 || k ? "/homebrew" : "");
+            if (stat(p, &st) == 0) walk_root(&w, p);
+        }
+    if (o.log) {
+        fprintf(o.log, "\n%d canciones distintas, %d carpetas, %d sin permiso, cortado %d\n", o.n, w.dirs, w.unreadable, w.cut);
+        finish(o.log, DIR_DATA "/escaneo.tmp", DIR_DATA "/escaneo.txt");
     }
     fprintf(f, "#fin %d %d %d %d\n", o.n, w.dirs, w.unreadable, w.cut);
     if (finish(f, DIR_DATA "/biblioteca.tmp", DIR_DATA "/biblioteca.txt") != 0) {

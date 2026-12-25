@@ -7,9 +7,10 @@
  * Reglas:
  *  - entra en subcarpetas hasta WALK_MAX_DEPTH niveles;
  *  - no sigue enlaces simbolicos (no hay ciclos);
- *  - saltea carpetas ocultas, las de sistema de Windows y las de juegos o
- *    apps (PPSA01234, CUSA01234 y sce_sys): un USB con juegos tiene cientos
- *    de miles de archivos que no son musica;
+ *  - saltea carpetas ocultas y las de sistema;
+ *  - de las carpetas de juegos o apps (PPSA01234, CUSA01234) mira solo la musica
+ *    suelta y una carpeta music adentro: un USB con juegos tiene cientos de miles
+ *    de archivos que no son musica, pero PPSA99515/music es la de esta app;
  *  - para a los WALK_MAX_DIRS carpetas o a los WALK_MAX_SECONDS segundos.
  */
 #pragma once
@@ -34,7 +35,11 @@ static inline int walk_skip_dir(const char *name) {
     if (name[0] == '.' || name[0] == '$') return 1;      /* ocultas, $RECYCLE.BIN */
     if (!strcasecmp(name, "System Volume Information")) return 1;
     if (!strcasecmp(name, "sce_sys") || !strcasecmp(name, "sce_module")) return 1;
-    /* PPSA01234, CUSA01234...: cuatro letras y cinco digitos */
+    return 0;
+}
+
+/* Carpeta de un juego o app: PPSA01234, CUSA01234-app...: cuatro letras y cinco digitos. */
+static inline int walk_is_game(const char *name) {
     if (strlen(name) >= 9) {
         int ok = 1;
         for (int i = 0; i < 4 && ok; i++) ok = (name[i] >= 'A' && name[i] <= 'Z');
@@ -44,11 +49,20 @@ static inline int walk_skip_dir(const char *name) {
     return 0;
 }
 
+/* Nombres comunes de la carpeta de musica dentro de la de una app. */
+static inline int walk_is_music_dir(const char *name) {
+    static const char *const k[] = { "music", "musica", "música", "songs", "canciones", "audio" };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (!strcasecmp(name, k[i])) return 1;
+    return 0;
+}
+
 typedef struct {
     void (*on_track)(void *ctx, const char *path);
     void *ctx;
     int tracks, dirs, unreadable, cut;    /* cut: se corto por un limite */
     time_t t0;
+    /* para el registro (opcional): cada carpeta vista o salteada */
+    void (*on_note)(void *ctx, const char *what, const char *path, int music, int other, const char *example);
 } walk_t;
 
 static inline int walk_limit(walk_t *w) {
@@ -73,27 +87,40 @@ static inline int walk_kind(const char *path, const struct dirent *e) {
     return -1;
 }
 
-static inline void walk_dir(walk_t *w, const char *dir, int depth) {
+static inline void walk_note(walk_t *w, const char *what, const char *path, int music, int other, const char *ex) {
+    if (w->on_note) w->on_note(w->ctx, what, path, music, other, ex);
+}
+
+/* game: la carpeta es de un juego (solo musica suelta y su carpeta music) */
+static inline void walk_dir_ex(walk_t *w, const char *dir, int depth, int game) {
     if (w->cut || walk_limit(w)) { w->cut = 1; return; }
     DIR *d = opendir(dir);
-    if (!d) { w->unreadable++; return; }
+    if (!d) { w->unreadable++; walk_note(w, "no se pudo abrir", dir, 0, 0, ""); return; }
     w->dirs++;
     struct dirent *e;
-    char path[WALK_PATH];
+    char path[WALK_PATH], ex[80] = "";
+    int music = 0, other = 0;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         int n = snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
         if (n <= 0 || n >= (int)sizeof path) continue;    /* ruta demasiado larga */
         int k = walk_kind(path, e);
         if (k == 0 && e->d_name[0] != '.' && fmt_is_music(e->d_name)) {
-            w->tracks++;
+            w->tracks++, music++;
             w->on_track(w->ctx, path);
-        } else if (k == 1 && depth < WALK_MAX_DEPTH && !walk_skip_dir(e->d_name)) {
-            walk_dir(w, path, depth + 1);
+        } else if (k == 1) {
+            if (depth >= WALK_MAX_DEPTH || walk_skip_dir(e->d_name) || (game && !walk_is_music_dir(e->d_name))) {
+                if (!game) walk_note(w, "salteada", path, 0, 0, "");
+                continue;
+            }
+            walk_dir_ex(w, path, depth + 1, walk_is_game(e->d_name));
             if (w->cut) break;
+        } else {
+            if (!other++) snprintf(ex, sizeof ex, "%s", e->d_name);
         }
     }
     closedir(d);
+    walk_note(w, game ? "de un juego" : "vista", dir, music, other, ex);
 }
 
 /* Recorre una carpeta (sin la barra final) y todo lo que tiene adentro.
@@ -104,7 +131,7 @@ static inline int walk_root(walk_t *w, const char *root) {
     size_t n = strlen(dir);
     while (n > 1 && dir[n - 1] == '/') dir[--n] = 0;
     int before = w->tracks, dirs = w->dirs;
-    walk_dir(w, dir, 0);
+    walk_dir_ex(w, dir, 0, 0);
     if (w->dirs == dirs && !w->cut) return -1;      /* no se pudo abrir la raiz */
     return w->tracks - before;
 }
@@ -128,7 +155,7 @@ static inline int walk_available(void (*on_dir)(void *ctx, const char *path), vo
         char path[WALK_PATH];
         int sub = 0;
         while ((e = readdir(d)) && sub < 64) {
-            if (walk_skip_dir(e->d_name)) continue;
+            if (walk_skip_dir(e->d_name) || walk_is_game(e->d_name)) continue;
             snprintf(path, sizeof path, "%s/%s", k_walk_roots[r], e->d_name);
             if (walk_kind(path, e) != 1) continue;
             on_dir(ctx, path);

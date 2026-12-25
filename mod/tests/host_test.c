@@ -328,6 +328,33 @@ int main(void) {
     }
     dc = 0;
 
+    /* 12. valores invalidos por todos lados: nunca salen al puerto y se recupera solo.
+     * (v3: un NaN en `duck` quedaba en `vol` y dejaba muda la consola hasta bajar del auto) */
+    const float malo[] = {NAN, INFINITY, -INFINITY, 1e30f};
+    for (int k = 0; k < 4; k++) {
+        setup(RS_MODE_SUMAR);
+        st.chime_ms = 0;
+        hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+        stop_after = 60;
+        thread_entry(0);
+        st.duck = st.vol = st.lp1 = st.lp2 = st.last[0] = st.fade = st.gain[RS_LFE] = malo[k];
+        ring[2 * ((st.wpos - 100) & (RS_RING - 1))] = malo[k];
+        st.quit = 0, nsent = 0, stop_after = 10;
+        thread_entry(0);
+        int inval = 0;
+        for (int b = 0; b < 10; b++)
+            for (int i = 0; i < 256; i++)
+                for (int c = 0; c < 8; c++) { const float v = at(b, i, c); inval += !(v >= -1.0f && v <= 1.0f); }
+        CHECK(inval == 0, "valor invalido %d: %d muestras invalidas al puerto", k, inval);
+        st.duck = 1.0f, st.gain[RS_LFE] = 1.0f;
+        for (int i = 0; i < 2 * (int)RS_RING; i++) if (!isfinite(ring[i]) || fabsf(ring[i]) > 8) ring[i] = 0;
+        st.quit = 0, nsent = 0, stop_after = 120;
+        thread_entry(0);
+        float pc = 0, plfe = 0;
+        for (int i = 0; i < 256; i++) pc = fmaxf(pc, fabsf(at(119, i, RS_C))), plfe = fmaxf(plfe, fabsf(at(119, i, RS_LFE)));
+        CHECK(pc > 0.05f && plfe > 0.001f, "valor invalido %d: no volvio el sonido (C %.3f, LFE %.4f)", k, pc, plfe);
+    }
+
     printf("%s (%d fallas)\n", fails ? "MAL" : "todo bien", fails);
     return fails != 0;
 }

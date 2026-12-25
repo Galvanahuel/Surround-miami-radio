@@ -83,6 +83,12 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Mod v3: si no baja con los dialogos, mandar surround.log, estado.txt y mezcla.bin
 - [ ] App 0.6: probar M4A/AAC, OGG y Opus (We Live And Die In The Shadows ya deberia sonar)
 - [ ] App 0.6: ver si aparecen los temas de Portal 2; si no, mandar tracks.txt y biblioteca.txt
+- [ ] Mod v4: con el juego cerrado, cerrar el payload viejo, cargar el elf nuevo y manejar un rato con la radio
+- [ ] Mod v4: confirmar que ya no se corta todo el sonido dentro del vehiculo
+- [ ] Mod v4: confirmar que la musica solo baja cuando habla alguien, y probar el boton Volumen dinamico
+- [ ] Mod v4: elegir el numero de volumen predeterminado y pasarlo
+- [ ] App 0.7: confirmar que aparecen los temas de Portal 2 (si no, escaneo.txt dice por que)
+- [ ] Mod: revisar si la voz del locutor (otro emisor de la misma emisora) tambien debe sonar atras
 
 ## Completadas
 

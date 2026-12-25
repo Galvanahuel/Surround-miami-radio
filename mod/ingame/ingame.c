@@ -121,7 +121,10 @@ rs_u64 hook(rs_u64 a, rs_u64 b, rs_u64 c, rs_u64 d, rs_u64 e, rs_u64 f) {
     float pk = st.peak_in * 0.98f;      /* decae en ~1 s */
     for (rs_u32 i = 0; i < RS_GRAIN; ++i) {
         const rs_u32 k = ((w + i) & (RS_RING - 1)) * 2;
-        const float l = b0[i], rr = b1[i];
+        float l = b0[i], rr = b1[i];
+        /* si el buffer trae basura (NaN, infinito), silencio: no puede entrar al anillo */
+        if (!(l > -8.0f && l < 8.0f)) l = 0.0f, st.bad_in++;
+        if (!(rr > -8.0f && rr < 8.0f)) rr = 0.0f, st.bad_in++;
         ((volatile float *)ring)[k] = l;
         ((volatile float *)ring)[k + 1] = rr;
         const float al = l < 0 ? -l : l;
@@ -153,7 +156,18 @@ static float lfe_lp(float x) {
     return st.lp2;
 }
 
-static float clampf(float v) { return v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v; }
+/* Lo ultimo antes del puerto. Un solo NaN en un puerto float deja muda la salida entera
+ * de la consola, no solo la nuestra (paso con la v3): se cambia por silencio. */
+static float clampf(float v) {
+    if (v >= -1.0f && v <= 1.0f) return v;
+    if (v > 1.0f && v < 1e6f) return 1.0f;
+    if (v < -1.0f && v > -1e6f) return -1.0f;
+    st.bad_out++;
+    return 0.0f;
+}
+
+/* v si esta entre lo y hi, si no def (tambien con NaN) */
+static float sane(float v, float lo, float hi, float def) { return v >= lo && v <= hi ? v : def; }
 
 /* Arma un bloque de 256 frames x 8 canales en outb. Exportada para la prueba en la PC.
  *
@@ -207,22 +221,23 @@ void rs_render(void) {
     /* Volumen: el del menu por lo que bajo el juego la radio (dialogos, locutor). Se
      * persigue por bloque (5,3 ms), baja en ~60 ms y sube en ~350 ms, y dentro del
      * bloque va en rampa: nunca salta. Con el mod callado se pone directo. */
-    const float want = st.master * st.duck;
-    const float v0 = st.fade > 0.0f ? st.vol : want;
+    const float want = sane(st.master, 0.0f, 1.0f, 0.36f) * sane(st.duck, 0.0f, 1.0f, 1.0f);
+    const float v0 = st.fade > 0.0f ? sane(st.vol, 0.0f, 1.0f, want) : want;
     const float v1 = v0 + (want - v0) * (want < v0 ? 0.085f : 0.015f);
     const float dv = (v1 - v0) / (float)RS_GRAIN;
     float vol = v0;
     float g[RS_NCH];
     rs_u32 map[RS_NCH];
     for (rs_u32 k = 0; k < RS_NCH; ++k) {
-        g[k] = st.gain[k];
+        g[k] = sane(st.gain[k], 0.0f, 2.0f, 0.0f);
         map[k] = st.map[k] & 7u;
     }
     float pk[RS_NCH];
     for (rs_u32 k = 0; k < RS_NCH; ++k) pk[k] = st.peak[k] * 0.98f;   /* decae en ~1 s */
 
-    float L0 = st.last[0], R0 = st.last[1];
-    float fade = st.fade;
+    st.lp1 = sane(st.lp1, -8.0f, 8.0f, 0.0f), st.lp2 = sane(st.lp2, -8.0f, 8.0f, 0.0f);
+    float L0 = sane(st.last[0], -8.0f, 8.0f, 0.0f), R0 = sane(st.last[1], -8.0f, 8.0f, 0.0f);
+    float fade = sane(st.fade, 0.0f, 1.0f, 0.0f);
     rs_u32 dw = st.dly_w;
 
     for (rs_u32 i = 0; i < RS_GRAIN; ++i) {

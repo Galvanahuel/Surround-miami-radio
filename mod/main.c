@@ -19,7 +19,7 @@
 // deja de capturar solo a los pocos segundos y el juego suena como siempre.
 //
 // Archivos en /data/radio-surround: config.txt (se relee en vivo), surround.log
-// y estado.txt (contadores, cada segundo).
+// y estado.txt (contadores, cada segundo). El menu web los muestra (y los de la app).
 
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <dirent.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -52,6 +53,7 @@
 #define BUILD      __DATE__ " " __TIME__
 #define TITLE      "PPSA38500"
 #define DIR_       "/data/radio-surround"
+#define DIR_APP_   "/data/surround-test"      // la app Surround Test: el menu tambien muestra sus archivos
 #define LOG_       DIR_ "/surround.log"
 #define LOG_OLD    DIR_ "/surround.prev.log"
 #define CFG_       DIR_ "/config.txt"
@@ -278,7 +280,8 @@ static const char *const k_libaudio[] = {"libSceAudioOut.sprx", NULL};
 struct cfg {
     uint32_t mode, mix, chime_ms, delay_ms, latency_ms, need_radio_on, off;
     uint32_t volume;       // 0..100, el numero del menu
-    uint32_t dialog;       // 0..200 %: cuanto bajar con los dialogos (100 = igual que el juego)
+    uint32_t dyn;          // volumen dinamico: 1 = bajar cuando el juego baja la radio (dialogos, locutor)
+    uint32_t dialog;       // 0..200 %: cuanto bajar (100 = igual que el juego)
     float gain[RS_NCH];
     uint32_t map[RS_NCH];
 };
@@ -290,7 +293,7 @@ static void cfg_defaults(struct cfg *c) {
     c->mode = RS_MODE_SUMAR;
     c->mix = RS_MIX_TODOS;          // el que mejor sono en la app
     c->chime_ms = 400, c->delay_ms = 0, c->latency_ms = 13;
-    c->volume = VOL_DEFAULT, c->dialog = 100;
+    c->volume = VOL_DEFAULT, c->dyn = 1, c->dialog = 100;
     c->need_radio_on = 1;
     const float g[RS_NCH] = {1.0f, 1.0f, 0.8f, 0.0f, 0.9f, 0.9f, 0.9f, 0.9f};
     for (unsigned k = 0; k < RS_NCH; k++) c->gain[k] = g[k], c->map[k] = k;
@@ -300,7 +303,7 @@ static void cfg_defaults(struct cfg *c) {
 // tal cual la da el juego, 60 = -9 dB, 50 = -12 dB, 25 = -24 dB.
 static float vol_gain(uint32_t v) { return (float)v * (float)v / 10000.0f; }
 
-static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float clampf(float v, float lo, float hi) { return v >= hi ? hi : v > lo ? v : lo; }   // NaN = lo
 
 // Una clave de config.txt o del menu web. Devuelve 1 si la conoce.
 static int cfg_set(struct cfg *c, const char *k, const char *v) {
@@ -308,6 +311,7 @@ static int cfg_set(struct cfg *c, const char *k, const char *v) {
     if (!strcmp(k, "modo")) c->mode = !strncasecmp(v, "reemplazar", 10) ? RS_MODE_REEMPLAZAR : RS_MODE_SUMAR;
     else if (!strcmp(k, "mezcla")) c->mix = !strncasecmp(v, "envolvente", 10) ? RS_MIX_ENVOLVENTE : RS_MIX_TODOS;
     else if (!strcmp(k, "volumen")) c->volume = (uint32_t)(clampf(f, 0, 100) + 0.5f);
+    else if (!strcmp(k, "dinamico")) c->dyn = atoi(v) != 0;
     else if (!strcmp(k, "dialogos")) c->dialog = (uint32_t)clampf(f, 0, 200);
     else if (!strcmp(k, "frontales")) c->gain[RS_FL] = c->gain[RS_FR] = clampf(f, 0, 2);
     else if (!strcmp(k, "centro")) c->gain[RS_C] = clampf(f, 0, 2);
@@ -351,10 +355,10 @@ static int cfg_parse(struct cfg *c, char *text) {
 
 static void cfg_log(const char *why) {
     const struct cfg *c = &g_cfg;
-    L("config (%s): modo %s, mezcla %s, volumen %u, dialogos %u%%, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
+    L("config (%s): modo %s, mezcla %s, volumen %u, dinamico %u (dialogos %u%%), ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
       "retardo %u ms, latencia %u ms, tono %u ms, mapa %u%u%u%u%u%u%u%u, exigir_radio %u, apagar %u",
       why, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar", c->mix == RS_MIX_TODOS ? "todos" : "envolvente",
-      c->volume, c->dialog, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
+      c->volume, c->dyn, c->dialog, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
       c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2], c->map[3], c->map[4], c->map[5],
       c->map[6], c->map[7], c->need_radio_on, c->off);
 }
@@ -377,7 +381,9 @@ static void cfg_save(void) {
         "\n"
         "# Volumen general del mod, de 0 a 100.\n"
         "volumen=%u\n"
-        "# Cuanto bajar cuando el juego baja la radio (dialogos, locutor), en %%:\n"
+        "# Volumen dinamico: 1 = bajar la musica cuando habla un acompanante o el locutor.\n"
+        "dinamico=%u\n"
+        "# Cuanto bajarla, en %%:\n"
         "# 0 = nada, 100 = lo mismo que el juego, 200 = el doble.\n"
         "dialogos=%u\n"
         "\n"
@@ -400,7 +406,7 @@ static void cfg_save(void) {
         "# 1 = apagar el mod (el juego vuelve a sonar normal).\n"
         "apagar=%u\n",
         CFG_VERSION, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
-        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dialog, c->gain[RS_FL], c->gain[RS_C],
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dyn, c->dialog, c->gain[RS_FL], c->gain[RS_C],
         c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0],
         c->map[1], c->map[2], c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->need_radio_on, c->off);
     int fd = open(CFG_ ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -760,9 +766,18 @@ static int g_sweep, g_sweeps;    // por donde va el barrido y cuantos van
 static uint32_t g_duck_w;        // wpos de la ultima medicion
 static float g_duck_sent = 1.0f, g_duck_now = 1.0f;
 static double g_duck_t0;         // desde cuando se busca sin encontrar
-static int g_duck_low, g_dumped;
+static int g_duck_low, g_dumped, g_want_dump;
 
-#define DK_NT 6                  // ticks de la radio que se comparan como maximo
+// Lo que midio el medidor en los ultimos dos minutos, para revisarlo en la PC
+// (/api/medidor, binario: "RSMD", version, tamano de cada fila, filas; de vieja a nueva).
+struct trace {
+    float t, rms, ratio, out;            // rms: la radio capturada
+    uint16_t id[DK_TRACK];
+    float lvl[DK_TRACK], coh[DK_TRACK];
+};
+#define NTRACE 12000
+static struct trace g_trace[NTRACE];
+static uint32_t g_ntrace;
 
 static void renew_lease(void) {
     uint32_t calls = 0;
@@ -780,6 +795,7 @@ static void duck_begin(void) {   // juego nuevo
 }
 
 static void duck_push(float v) {
+    if (!(v >= 0.0f && v <= 1.0f)) v = 1.0f;   // un NaN aca dejo muda la consola con la v3
     g_duck_now = v;
     const float dif = v - g_duck_sent;
     if (dif < 0.01f && dif > -0.01f && !(v == 1.0f && g_duck_sent != 1.0f)) return;
@@ -832,9 +848,9 @@ static void duck_dump(void) {
 
 // Una medicion. Se llama cada ~10 ms mientras suena la radio.
 static void duck_poll(void) {
-    static float sweep[32 * DK_N], cand[DK_TRACK * DK_N], ticks[DK_NT * 2 * DK_N];
+    static float sweep[32 * DK_N], cand[DK_TRACK * DK_N], ticks[DK_MAXNT * 2 * DK_N];
     uint32_t w0 = 0, w1 = 0;
-    if (!rd(SVA(wpos), &w0, 4) || w0 == g_duck_w || w0 < DK_NT * RS_GRAIN) return;   // sin tick nuevo
+    if (!rd(SVA(wpos), &w0, 4) || w0 == g_duck_w || w0 < DK_MAXNT * RS_GRAIN) return;   // sin tick nuevo
     g_duck_w = w0;
     uint64_t mx = 0, pool = 0;
     if (!rd64(g_base + RVA_MIXER, &mx) || !mx || !rd64(mx + OFF_MIXER_POOL, &pool) || !pool) return;
@@ -844,7 +860,7 @@ static void duck_poll(void) {
     }
     int ids[DK_TRACK];
     const int n = g_duck.n;
-    memcpy(ids, g_duck.id, sizeof ids);
+    for (int i = 0; i < n; i++) ids[i] = g_duck.t[i].id;
     for (int i = 0; i < n; i++)
         if (!rd_ex(pool + (uint64_t)ids[i] * 1024, cand + i * DK_N, 1024, 0)) return;
     // Buscando, 32 buffers por vez; ya encontrados, de a 8 para no gastar.
@@ -858,7 +874,16 @@ static void duck_poll(void) {
     if (!rd(SVA(wpos), &w1, 4) || w1 - w0 > 3 * RS_GRAIN) return;   // tardo demasiado: no se sabe de que tick es
     const int nt = 3 + (int)((w1 - w0) / RS_GRAIN);
     if (!read_ticks(w1, nt, ticks)) return;
-    if (n) duck_track(&g_duck, cand, ticks, nt);
+    if (n && duck_track(&g_duck, cand, ticks, nt)) {
+        struct trace *r = &g_trace[g_ntrace++ % NTRACE];
+        memset(r, 0, sizeof *r);
+        double p = 0;
+        for (int i = 0; i < nt * 2 * DK_N; i++) p += (double)ticks[i] * ticks[i];
+        r->t = (float)(now_s() - g_t0), r->rms = sqrtf((float)(p / (nt * 2 * DK_N)));
+        r->ratio = g_duck.ratio, r->out = duck_out(&g_duck, 1.0f);
+        for (int i = 0; i < g_duck.n; i++)
+            r->id[i] = (uint16_t)g_duck.t[i].id, r->lvl[i] = g_duck.t[i].level, r->coh[i] = g_duck.t[i].coh;
+    }
     if (cnt > 0) duck_sweep(&g_duck, at, cnt, sweep, ticks, nt);
     g_sweep = at + (cnt > 0 ? cnt : 32);
     if (g_sweep >= g_nbuf) {
@@ -870,20 +895,22 @@ static void duck_poll(void) {
         if (duck_pick(&g_duck, g_nbuf, is, 2 + RS_FSRC)) {
             char b[400];
             int bn = 0;
-            for (int i = 0; i < g_duck.n && bn < (int)sizeof b - 40; i++)
-                bn += snprintf(b + bn, sizeof b - (size_t)bn, " %d(nivel %.2f, parecido %.2f)", g_duck.id[i],
-                               g_duck.lvl[g_duck.id[i]], g_duck.coh[g_duck.id[i]]);
-            L("medidor: la radio con su volumen esta en %d de %d buffers:%s", g_duck.n, g_nbuf, b);
+            b[0] = 0;
+            for (int i = 0; i < g_duck.n && bn < (int)sizeof b - 40; i++) {
+                const int id = g_duck.t[i].id;
+                bn += snprintf(b + bn, sizeof b - (size_t)bn, " %d(%.2f, %.2f)", id, g_duck.lvl[id], g_duck.coh[id]);
+            }
+            L("medidor: sigo %d de %d buffers (nivel, parecido):%s", g_duck.n, g_nbuf, b);
         }
     }
     const float out = duck_out(&g_duck, (float)g_cfg.dialog / 100.0f);
     if (!g_duck_low && out < 0.7f) {
         g_duck_low = 1;
-        L("medidor: el juego bajo la radio (nivel %.3f de %.3f): bajo los parlantes a %.0f%%", g_duck.level, g_duck.ref,
-          out * 100);
+        L("medidor: el juego bajo la radio al %.0f%% (%d buffers): bajo los parlantes a %.0f%%", g_duck.ratio * 100,
+          g_duck.voters, out * 100);
     } else if (g_duck_low && out > 0.95f) {
         g_duck_low = 0;
-        L("medidor: la radio volvio a su volumen (nivel %.3f)", g_duck.level);
+        L("medidor: la radio volvio a su volumen (%.0f%%)", g_duck.ratio * 100);
     }
     duck_push(out);
 
@@ -920,15 +947,16 @@ static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, ui
                      "\n[hilo]\n  %s (rc %d), sceAudioOutInit %#x, sceAudioOutOpen %#x, vivo %u\n"
                      "  bloques %u, fallos %u (ultimo rc %#x), sonando %u, arranques %u, faltantes %u, saltos %u\n"
                      "  anillo %d frames\n"
-                     "\n[volumen]\n  menu %u de 100, la radio en el juego al %.0f%% (nivel %.3f, normal %.3f), aplicado %.3f\n"
-                     "  medidor: %d buffers elegidos, %d legibles, %d barridos, %u mediciones\n"
+                     "\n[volumen]\n  menu %u de 100, volumen dinamico %s, la radio al %.0f%%, aplicado %.3f\n"
+                     "  medidor: %d buffers elegidos, %d opinan, %d legibles, %d barridos\n"
+                     "  muestras invalidas frenadas: %u al capturar, %u al sacar\n"
                      "\n[salida]\n  picos por indice: 0=%.3f 1=%.3f 2=%.3f 3=%.3f 4=%.3f 5=%.3f 6=%.3f 7=%.3f\n",
                      BUILD, (int)g_pid, g_block, veh, on, sound, s->active, s->calls, s->hits, s->ticks, s->foreign,
                      s->switches, s->nch_seen, s->peak_in, s->zeroed, thr_name(s->thr_flag), s->thr_rc,
                      (unsigned)s->init_rc, (unsigned)s->open_rc, s->running, s->blocks, s->out_err,
                      (unsigned)s->last_out_rc, s->playing, s->primes, s->under, s->over, (int)(s->wpos - s->rpos),
-                     g_cfg.volume, g_duck_now * 100, g_duck.level, g_duck.ref, s->vol, g_duck.n, g_nbuf, g_sweeps,
-                     g_duck.measures, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
+                     g_cfg.volume, g_cfg.dyn ? "si" : "no", g_duck_now * 100, s->vol, g_duck.n, g_duck.voters, g_nbuf, g_sweeps,
+                     s->bad_in, s->bad_out, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
     int fd = open(STATUS_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) { write(fd, b, n); close(fd); }
 }
@@ -997,6 +1025,89 @@ static void respond(int c, const char *ctype, const char *body, size_t n) {
     send_all(c, body, n);
 }
 
+// ---- archivos de diagnostico, solo lectura y solo de estas dos carpetas
+static const char *const k_diag_dir[2] = {DIR_, DIR_APP_};
+static const char *const k_diag_name[2] = {"mod", "app"};
+
+// Manda n bytes sin soltar el permiso del hook: un archivo grande tarda y la musica no se corta.
+static int send_big(int c, const char *b, size_t n) {
+    int idle = 0;
+    for (size_t o = 0; o < n;) {
+        const ssize_t w = send(c, b + o, n - o > 65536 ? 65536 : n - o, 0);
+        if (g_block) renew_lease();
+        if (w > 0) o += (size_t)w, idle = 0;
+        else if (w == 0 || (errno != EAGAIN && errno != EINTR) || ++idle > 20) return 0;
+    }
+    return 1;
+}
+
+static void send_head(int c, const char *ctype, size_t n) {
+    char h[192];
+    const int hn = snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, n);
+    send_all(c, h, (size_t)hn);
+}
+
+static void send_404(int c) {
+    static const char r[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    send_all(c, r, sizeof r - 1);
+}
+
+// /api/archivos: [{"ruta":"mod/surround.log","bytes":123,"fecha":1798170427},...]
+static void send_list(int c) {
+    static char j[16384];
+    int n = snprintf(j, sizeof j, "[");
+    for (int k = 0; k < 2; k++) {
+        DIR *d = opendir(k_diag_dir[k]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) && n < (int)sizeof j - 700) {
+            char p[512];
+            struct stat sb;
+            if (e->d_name[0] == '.' || strpbrk(e->d_name, "\"\\<>&%?#")) continue;
+            snprintf(p, sizeof p, "%s/%s", k_diag_dir[k], e->d_name);
+            if (lstat(p, &sb) != 0 || !S_ISREG(sb.st_mode)) continue;
+            n += snprintf(j + n, sizeof j - (size_t)n, "%s{\"ruta\":\"%s/%s\",\"bytes\":%lld,\"fecha\":%lld}", n > 1 ? "," : "",
+                          k_diag_name[k], e->d_name, (long long)sb.st_size, (long long)sb.st_mtime);
+        }
+        closedir(d);
+    }
+    n += snprintf(j + n, sizeof j - (size_t)n, "]");
+    respond(c, "application/json", j, (size_t)n);
+}
+
+// /archivo/mod/NOMBRE o /archivo/app/NOMBRE. El nombre no puede tener carpetas.
+static void send_file(int c, const char *what) {
+    static char buf[65536];
+    char p[512];
+    struct stat sb;
+    const int k = !strncmp(what, "mod/", 4) ? 0 : !strncmp(what, "app/", 4) ? 1 : -1;
+    const char *name = what + 4;
+    if (k < 0 || !*name || name[0] == '.' || strchr(name, '/')) { send_404(c); return; }
+    snprintf(p, sizeof p, "%s/%s", k_diag_dir[k], name);
+    if (lstat(p, &sb) != 0 || !S_ISREG(sb.st_mode)) { send_404(c); return; }
+    const int fd = open(p, O_RDONLY);
+    if (fd < 0) { send_404(c); return; }
+    size_t left = (size_t)sb.st_size;
+    const char *dot = strrchr(name, '.');
+    const int text = dot && (!strcmp(dot, ".txt") || !strcmp(dot, ".log"));
+    send_head(c, text ? "text/plain; charset=utf-8" : "application/octet-stream", left);
+    while (left) {
+        const ssize_t r = read(fd, buf, left < sizeof buf ? left : sizeof buf);
+        if (r <= 0 || !send_big(c, buf, (size_t)r)) break;
+        left -= (size_t)r;
+    }
+    close(fd);
+}
+
+static void send_trace(int c) {
+    const uint32_t n = g_ntrace < NTRACE ? g_ntrace : NTRACE, first = g_ntrace < NTRACE ? 0 : g_ntrace % NTRACE;
+    const uint32_t h[4] = {0x444D5352 /* RSMD */, 1, sizeof g_trace[0], n};
+    send_head(c, "application/octet-stream", sizeof h + n * sizeof g_trace[0]);
+    if (send_big(c, (const char *)h, sizeof h) && send_big(c, (const char *)&g_trace[first], (n - first) * sizeof g_trace[0]))
+        send_big(c, (const char *)g_trace, first * sizeof g_trace[0]);
+}
+
 static void urldec(char *s) {
     char *o = s;
     for (char *p = s; *p; p++) {
@@ -1021,7 +1132,7 @@ static int state_json(char *j, size_t cap) {
     const float fill_ms = ok ? (float)(int)(s->wpos - s->rpos) / 48.0f : 0.0f;
     return snprintf(j, cap,
         "{\"build\":\"%s\",\"fase\":\"%s\",\"instalado\":%d,"
-        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%u,\"dialogos\":%u,\"frontales\":%.2f,\"centro\":%.2f,"
+        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%u,\"dinamico\":%u,\"dialogos\":%u,\"frontales\":%.2f,\"centro\":%.2f,"
         "\"lfe\":%.2f,\"laterales\":%.2f,\"traseros\":%.2f,\"retardo_ms\":%u,\"latencia_ms\":%u,\"tono_ms\":%u,"
         "\"mapa\":[%u,%u,%u,%u,%u,%u,%u,%u],\"apagar\":%u},"
         "\"juego\":{\"vehiculo\":%d,\"radio\":%u,\"nivel\":%.0f,\"medidor\":%d,\"emisora\":%u,\"activo\":%u},"
@@ -1029,9 +1140,9 @@ static int state_json(char *j, size_t cap) {
         "\"anillo_ms\":%.1f,\"velocidad\":%.4f},"
         "\"radio\":%.3f,\"picos\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}",
         BUILD, g_phase, ok, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
-        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dialog, c->gain[RS_FL], c->gain[RS_C],
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dyn, c->dialog, c->gain[RS_FL], c->gain[RS_C],
         c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
-        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->off, g_veh != 0, g_on, g_duck_now * 100, g_duck.n,
+        c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->off, g_veh != 0, g_on, g_duck_now * 100, g_duck.voters,
         g_sound, g_active, port,
         ok && s->open_rc > 0, ok ? s->blocks : 0, ok ? s->under : 0, ok ? s->over : 0, fill_ms,
         ok ? s->step : 1.0f, ok ? s->peak_in : 0.0f, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4],
@@ -1089,6 +1200,16 @@ static void http_poll(void) {
             if (!g_cfg.chime_ms) wr(SVA(chime_ms), &(uint32_t){400}, 4);
             wr(SVA(chime_left), &left, 4);
         }
+        respond(c, "application/json", "{\"ok\":1}", 8);
+    } else if (!strcmp(path, "/api/archivos")) {
+        send_list(c);
+    } else if (!strncmp(path, "/archivo/", 9)) {
+        urldec(path + 9);
+        send_file(c, path + 9);
+    } else if (!strcmp(path, "/api/medidor")) {
+        send_trace(c);
+    } else if (!strcmp(path, "/api/foto")) {      // guarda mezcla.bin en cuanto suene la radio
+        g_want_dump = 1;
         respond(c, "application/json", "{\"ok\":1}", 8);
     } else if (!strcmp(path, "/api/log")) {
         static char lb[16384];
@@ -1175,8 +1296,9 @@ static void watch(void) {
         if (!active && last_active) duck_push(1.0f), g_duck_low = 0;
         last_target = target, last_active = active, last_on = on;
         g_veh = veh, g_sound = target, g_active = active, g_on = on;
-        if (active && g_cfg.mode == RS_MODE_SUMAR && g_cfg.dialog) duck_poll();
-        else if (g_duck_now != 1.0f) duck_push(1.0f);
+        if (active && g_cfg.mode == RS_MODE_SUMAR && g_cfg.dyn && g_cfg.dialog) duck_poll();
+        else if (g_duck_now != 1.0f) duck_push(1.0f), g_duck_low = 0;
+        if (g_want_dump && active && g_nbuf > 0) g_want_dump = 0, duck_dump();
         renew_lease();
 
         const double t = now_s();

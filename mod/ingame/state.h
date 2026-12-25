@@ -122,9 +122,10 @@ struct rs_state {
     float  lp1, lp2;       /* paso bajo del LFE */
     float  osc_c, osc_s;   /* oscilador del tono de prueba */
     rs_u32 chime_left;
+    rs_u32 bad_in, bad_out;   /* muestras invalidas (NaN, infinito o basura) frenadas al capturar y al sacar */
 };
 
-#define RS_VERSION 3u
+#define RS_VERSION 4u
 #define RS_TAG "RSURBLK1"
 
 #endif

@@ -39,7 +39,7 @@
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.6"
+#define APP_VERSION "0.7"
 /* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
 #define TITLE_ID    "PPSA99515"
 
@@ -702,14 +702,13 @@ static void rebuild_tracks(void) {
 
     /* 2. las carpetas elegidas */
     if (g_can_list) {
-        walk_t w = { on_walk_track, NULL, 0, 0, 0, 0, time(NULL) };
+        walk_t w = { on_walk_track, NULL, 0, 0, 0, 0, time(NULL), NULL };
         for (int i = 0; i < g_nroots; i++) {
             int before = g_ntracks;
             int r = walk_root(&w, g_roots[i]);
             g_root_count[i] = r < 0 ? -1 : g_ntracks - before;
             sb_printf(&g_trk, "  %-40s %d pistas (con subcarpetas)\n", g_roots[i], g_root_count[i]);
         }
-        g_lib_tracks = w.tracks;
         g_lib_dirs = w.dirs;
         g_lib_cut = w.cut;
         g_navail = 0;
@@ -728,6 +727,7 @@ static void rebuild_tracks(void) {
         w++;
     }
     g_ntracks = w;
+    g_lib_tracks = w;                /* lo que se anuncia es lo que esta en la lista */
     au_set_tracks(g_tracks, g_ntracks);
     lg("pistas: %d", g_ntracks);
     sb_printf(&g_trk, "\n[pistas: %d]\n", g_ntracks);

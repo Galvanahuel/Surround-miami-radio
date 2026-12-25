@@ -70,8 +70,10 @@ subcarpetas, en:
   `/data/surround-test/carpetas.txt`, que también se puede editar a mano (una carpeta
   por línea).
 
-Se saltean las carpetas ocultas, las de sistema y las de juegos o apps (`PPSA01234`,
-`CUSA01234`, `sce_sys`), así que un USB con juegos no demora la búsqueda. Hay un tope
+Se saltean las carpetas ocultas y las de sistema. De las de juegos o apps (`PPSA01234`,
+`CUSA01234`) se mira solo la música suelta y su carpeta `music`, así que un USB con juegos no
+demora la búsqueda. (Hasta la 0.6 se salteaban enteras, incluida `PPSA99515/music`.) Un tema que
+está en dos carpetas elegidas se cuenta una sola vez. Hay un tope
 de 25 s y 2000 pistas. Cualquier frecuencia sirve (se resamplea a 48 kHz). Un FLAC o
 WAV de **6 u 8 canales** se reproduce con sus canales originales: es la mejor prueba de
 surround real.
@@ -168,6 +170,7 @@ problema, copiá la carpeta entera al pendrive con el explorador de archivos.
 | `status.txt` | El estado completo, reescrito cada 2 s: puerto, `GetPortState`, bloques y fallos, picos por canal, lo que suena, último error y la configuración en uso. Si la app se cuelga, queda el último. |
 | `tracks.txt` | Qué carpetas de música se probaron, con qué resultado (y el `errno` si falló) y la lista final de pistas. |
 | `carpetas.txt` | Las carpetas donde se busca música (página Carpetas). |
+| `escaneo.txt` | Cada carpeta que recorrió o salteó el escáner, con cuánta música y cuántos otros archivos tenía. Si falta un tema, acá se ve por qué. |
 | `biblioteca.txt` | La lista que dejó el escáner: las pistas y, en líneas con `#`, cuántas encontró en cada carpeta. |
 | `disponibles.txt` | Los USB y discos que vio el escáner, con sus carpetas de primer nivel. |
 | `crash.txt` | Solo si la app se cae: señal, dirección de la falla, registros `rip`/`rsp`/`rbp` y el último paso del arranque. Al abrir la app de nuevo pasa a `crash.prev.txt`. |
