@@ -73,7 +73,7 @@ jobs:
         run: |
           set -o pipefail
           make -C app 2>&1 | tee compilar.log || {
-            echo "::error::$(grep -aE 'error|ERROR|undefined|FALTA|SIN MODULO|PROHIBIDO' compilar.log | cut -c1-300 | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error::$(grep -aE 'error|ERROR|undefined|FALTA|SIN MODULO|MODULO QUE|PROHIBIDO' compilar.log | grep -v Werror | cut -c1-300 | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
             exit 1
           }
 

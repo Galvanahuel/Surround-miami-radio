@@ -67,6 +67,15 @@ builtins="$("$(command -v "${PS5_CLANG:-clang-18}")" --print-resource-dir)/lib/l
     done
     echo ')'
 } > "$work/surround/libcxx.a"
+# El guion del enlazador, con los limites de las tablas de excepciones que pide
+# libunwind: las mismas lineas que le agrega ProsperoRadio (GPL-3.0-or-later).
+git -C "$work" checkout --quiet -- tooling/native/ps5-pie.ld
+cat >> "$work/tooling/native/ps5-pie.ld" <<'LD'
+PROVIDE(__eh_frame_start = ADDR(.eh_frame));
+PROVIDE(__eh_frame_end = ADDR(.eh_frame) + SIZEOF(.eh_frame));
+PROVIDE(__eh_frame_hdr_start = ADDR(.eh_frame_hdr));
+PROVIDE(__eh_frame_hdr_end = ADDR(.eh_frame_hdr) + SIZEOF(.eh_frame_hdr));
+LD
 
 # 3. Compilar, enlazar, firmar y armar la carpeta.
 make -C "$work" app \
@@ -90,7 +99,7 @@ rm -rf "$app/dist"
 mkdir -p "$app/dist"
 python3 "$app/tools/check_imports.py" "$work/build/llvm-pie.elf" \
     "$work/.deps/native/ps5-payload-sdk/target/lib" \
-    "$work/tooling/native/runtime/api-surface.txt" "$app/dist/imports.txt"
+    "$work/tooling/native/runtime/api-surface.txt" "$work/build/obj/surround" "$app/dist/imports.txt"
 
 # 4. Copiar el resultado y agregar la carpeta music/ (como OliSe Player).
 cp -a "$work/dist/$title_id" "$app/dist/$title_id"

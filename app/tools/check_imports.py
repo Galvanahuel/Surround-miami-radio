@@ -12,9 +12,12 @@ Este script reproduce como el conversor de la plantilla asigna cada simbolo
 a un modulo (tooling/native/sce_module_writer.cpp: en el orden de DT_NEEDED,
 el primer stub del SDK que lo exporta) y, para los que van al modulo "libc",
 busca su NID en tooling/native/runtime/api-surface.txt. Si falta alguno, el
-build falla y lo nombra. Tambien falla si algo importa stdout.
+build falla y lo nombra. Tambien falla si nuestro codigo importa stdout, y si
+un import cae en libScePosixForWebKit: ese modulo no se carga en una app
+nativa, asi que enlaza bien pero la llamada salta a la direccion 0
+(docs/CURL.md de la plantilla).
 
-  check_imports.py <llvm-pie.elf> <sdk target/lib> <api-surface.txt> [informe.txt]
+  check_imports.py <llvm-pie.elf> <sdk target/lib> <api-surface.txt> <carpeta de .o> [informe.txt]
 """
 import base64
 import glob
@@ -27,9 +30,11 @@ NID_SUFFIX = bytes.fromhex("518D64A635DED8C1E6B039B1C3E55230")
 
 # stdout no esta inicializado en una app nativa de la plantilla: su codigo
 # nunca usa printf (el self-update-helper escribe con write(STDOUT_FILENO)).
-# Cualquier printf/puts/putchar lo importa, asi que se prohibe sin importar
-# a que modulo vaya.
+# Cualquier printf/puts/putchar lo importa, asi que se prohibe en nuestros .o.
+# En el ejecutable puede aparecer igual: libcurl guarda el puntero como destino
+# por defecto, sin usarlo si hay CURLOPT_WRITEFUNCTION (siempre, en src/net/).
 FORBIDDEN = {"__stdoutp"}
+NOT_LOADED = {"libScePosixForWebKit"}
 # La SDL2 de pacbrew importa stdin y stderr en caminos que la app no usa, y
 # OliSe Player (mismas librerias) funciona en hardware: solo aviso.
 WARN = {"__stderrp", "__stdinp"}
@@ -82,8 +87,8 @@ def norm(soname):
 
 
 def main():
-    pie, libdir, surface = sys.argv[1:4]
-    report = sys.argv[4] if len(sys.argv) > 4 else None
+    pie, libdir, surface, objects = sys.argv[1:5]
+    report = sys.argv[5] if len(sys.argv) > 5 else None
 
     data = open(pie, "rb").read()
     secs = sections(data)
@@ -105,12 +110,22 @@ def main():
             shim.add(line.split("|", 1)[0])
 
     lines, missing = [], []
+    ours = sorted(glob.glob(os.path.join(objects, "**", "*.o"), recursive=True))
+    if not ours:
+        sys.exit("ERROR: no hay archivos .o en " + objects)
+    for path in ours:
+        d = open(path, "rb").read()
+        if any(n in FORBIDDEN and sh == 0 for n, _, sh in symbols(d, sections(d), 2)):
+            lines.append("%s: PROHIBIDO (stdio sin inicializar: no usar printf/stdout/stderr)" % path)
+            missing.append("stdout en " + os.path.basename(path))
     for name in sorted(wanted):
         module = next((m for m in needed if name in stubs.get(m, ())), None)
         modname = module.split(".")[0] if module else "?"
         status = ""
         if name in FORBIDDEN:
-            status = "PROHIBIDO (stdio sin inicializar: no usar printf/stdout/stderr)"
+            status = "aviso: stdout, solo desde una biblioteca"
+        elif modname in NOT_LOADED:
+            status = "MODULO QUE NO SE CARGA: definirlo en la app"
             missing.append(name)
         elif name in WARN:
             status = "aviso: stdin/stderr (no usarlos; el log va a archivo)"
@@ -135,7 +150,7 @@ def main():
         sys.stderr.write("\nERROR: imports sin resolver en la consola: %s\n" % ", ".join(missing))
         return 1
     libc = sum(1 for l in lines if l.endswith("shim ok"))
-    print("imports: %d (al modulo libc %d, todos en el libc.prx de la plantilla); nada importa stdout" % (len(wanted), libc))
+    print("imports: %d (al modulo libc %d, todos en el libc.prx de la plantilla); nuestro codigo no usa stdout" % (len(wanted), libc))
     return 0
 
 
