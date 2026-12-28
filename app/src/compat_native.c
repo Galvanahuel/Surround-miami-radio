@@ -9,6 +9,8 @@
 #ifdef __PROSPERO__
 
 #include <stddef.h>
+#include <string.h>
+#include <strings.h>
 
 #include "audio.h"      /* lg */
 
@@ -26,6 +28,16 @@ char *nl_langinfo(int item) {
 __attribute__((noreturn)) void __assert(const char *function, const char *file, int line, const char *expression) {
     lg("assert: %s (%s:%d, %s)", expression ? expression : "?", file ? file : "?", line, function ? function : "?");
     __builtin_trap();
+}
+
+/* Lo pide libcurl y solo esta en libScePosixForWebKit, un modulo que una app
+ * nativa no carga: sin esto la llamada saltaria a la direccion 0. */
+char *strcasestr(const char *text, const char *what) {
+    const size_t n = strlen(what);
+    for (;; text++) {
+        if (!strncasecmp(text, what, n)) return (char *)text;
+        if (!*text) return NULL;
+    }
 }
 
 #endif
