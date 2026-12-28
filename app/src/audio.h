@@ -9,6 +9,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Frames por bloque: validos 256..2048 de a 256 (SDL_ps5audio.c, shadPS4).
  * 1024 (21 ms) deja margen para decodificar y leer del USB en el mismo hilo. */
 #define AU_GRAIN   1024u
@@ -97,6 +101,7 @@ typedef struct {
 
     /* archivo */
     int      playing;
+    int      online;        /* 1 = suena una fuente en linea (stream.c) */
     int      track;         /* indice en la lista, -1 */
     char     src[160];      /* descripcion de lo que suena */
     char     info[96];      /* "44100 Hz, 2 can., MP3" */
@@ -124,6 +129,7 @@ void au_set_tracks(char (*paths)[AU_PATH_MAX], int n);
 void au_play(int index);
 void au_next(int dir);                /* +1 / -1 */
 void au_stop(void);
+void au_play_online(void);            /* lo que se pidio con st_play (online.h) */
 
 /* Nombres para mostrar */
 const char *au_logical_name(int lg);
@@ -137,3 +143,7 @@ const char *au_pad_name(int m);
 /* Log solo al archivo abierto con lg_open (0 si lo pudo abrir); nunca a stdout. */
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int  lg_open(const char *path);
+
+#ifdef __cplusplus
+}
+#endif

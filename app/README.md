@@ -3,10 +3,11 @@
 App nativa para PS5 que reproduce música y señales de prueba por **todos los
 parlantes** del sistema (5.1 / 7.1 por HDMI), con un menú en pantalla que se maneja
 con el mando. Sirve para comprobar, antes de volver al mod de GTA VI, que un proceso
-puede sacar audio multicanal y en qué orden quedan los canales.
+puede sacar audio multicanal y en qué orden quedan los canales. Desde la 0.8 también
+reproduce el **sonido de videos de YouTube y radios de internet**, con la misma mezcla.
 
-Pensado para firmware 13.60 con etaHEN + kstuff + ShadowMount+. **Todavía no se probó
-en la consola.**
+Pensado para firmware 13.60 con etaHEN + kstuff + ShadowMount+. La parte en línea (0.8)
+**todavía no se probó en la consola**.
 
 ## Cómo está hecha
 
@@ -136,6 +137,8 @@ DualSense (puerto `PADSPK`, mono, con el usuario en primer plano).
 **Música:** X reproduce, círculo para, L2/R2 pista anterior o siguiente, cuadrado busca
 de nuevo. La prueba de parlantes pausa la música mientras suena.
 
+**En línea:** ver la sección siguiente.
+
 **Carpetas:** arriba, las carpetas donde se busca (`[x]`) con cuántas pistas encontró
 cada una. Abajo, los USB y discos conectados y sus carpetas (`[ ]`). X agrega o quita
 una carpeta y vuelve a buscar; cuadrado busca de nuevo.
@@ -156,6 +159,46 @@ Arriba de todo se ve el estado del puerto y lo que informa
 `sceAudioOutGetPortState`: **cuántos canales tiene la salida real** (2, 6 u 8). Abajo,
 un vúmetro por canal físico con lo que se está mandando.
 
+## En línea: YouTube y radios
+
+Solo el sonido, sin la imagen del video. Lo que suena pasa por el mismo motor que la
+música: modo de mezcla, ganancias, retardo, mapa y altavoz del mando funcionan igual, y
+se pueden cambiar mientras suena. Un video con pista 5.1 suena con sus 6 canales.
+
+En la página **En línea** se puede buscar en YouTube, buscar radios por nombre, elegir
+radios por país o género, abrir un enlace (video, lista de YouTube, radio o archivo de
+audio) y ver los favoritos.
+
+| Botón | En el menú y las listas | En el teclado |
+|---|---|---|
+| X | Elegir / reproducir | Escribir la letra |
+| Cuadrado | Parar | Borrar |
+| Triángulo | Agregar o quitar de favoritos | Espacio |
+| Círculo | Volver al menú | Cancelar |
+| L2 / R2 | Anterior / siguiente | |
+| L1 / R1 | Cambiar de página | Mayúsculas |
+| Options | | Buscar |
+
+Al terminar un video sigue el próximo de la lista.
+
+**Desde el celular** es más cómodo: en la misma red, abrí la dirección que muestra la
+página En línea (`http://IP-DE-LA-PS5:8090`). Ahí se escribe o se pega el enlace, se elige
+de la lista y se cambian volumen, mezcla y altavoz del mando. Solo atiende en la red local
+y no tiene contraseña: cualquiera conectado a esa red puede usarla.
+
+Qué anda y qué no:
+- **YouTube** no ofrece esto oficialmente: la app pide lo mismo que piden sus propias apps,
+  sin cuenta. Si YouTube cambia algo puede dejar de andar hasta que se actualice. No abre
+  videos privados, con edad restringida ni de pago.
+- **Radios:** MP3, AAC, Ogg Vorbis y Opus, por HTTP o HTTPS, y HLS (`.m3u8`). El
+  catálogo es el público de radio-browser.info. Si una radio se corta, la app vuelve a
+  conectarse.
+- **Con protección (DRM) no:** Spotify, Netflix, etc.
+
+Cómo está hecho: `src/net/` (C++ con libcurl) busca y descarga; `src/stream.c` decodifica
+en otro hilo y guarda hasta 12 s por adelantado; `src/audio.c` lee de ahí en vez de un
+archivo. `log.txt` cuenta cada paso (líneas `en linea`, `youtube`, `yt` y `radios`).
+
 ## Archivos de diagnóstico
 
 Van a **`/data/surround-test/`** (si la app no puede escribir ahí, a su propio
@@ -175,6 +218,7 @@ problema, copiá la carpeta entera al pendrive con el explorador de archivos.
 | `disponibles.txt` | Los USB y discos que vio el escáner, con sus carpetas de primer nivel. |
 | `crash.txt` | Solo si la app se cae: señal, dirección de la falla, registros `rip`/`rsp`/`rbp` y el último paso del arranque. Al abrir la app de nuevo pasa a `crash.prev.txt`. |
 | `config.txt` | La configuración guardada. |
+| `favoritos.txt` | Los favoritos de la página En línea, uno por línea. |
 
 El informe de crash es un port a C del ejemplo `crash-report` de la plantilla, en la
 versión de ProsperoStore: el manejador de señales no reserva memoria ni usa stdio.
@@ -211,7 +255,7 @@ o WSL con clang-18, lld-18, ninja, python3, git, curl y wget:
 
 ```
 make -C app          # dist/PPSA99515/ y dist/PPSA99515.zip
-make -C app test     # prueba del motor de audio en la PC
+make -C app test     # pruebas en la PC
 ```
 
 La primera vez baja la plantilla, el SDK de ps5-payload-dev y los paquetes de pacbrew
@@ -247,7 +291,15 @@ stubs de las funciones `sce*` y verifica, sin consola:
 - que al reabrir se abre el nuevo puerto antes de cerrar el viejo, y que si el nuevo
   falla el viejo sigue sonando;
 - la salida float;
-- que una lista de archivos vacíos no queda en bucle.
+- que una lista de archivos vacíos no queda en bucle;
+- que lo que llega por la red sale por los mismos canales.
+
+`tests/net_test.cpp` prueba la parte en línea contra un servidor en la misma PC
+(`tests/net_server.py`): descargas que se cortan, enlaces de YouTube que vencen, radios con
+títulos, HLS en vivo y errores. Se corre dos veces, con control de memoria y con control de
+carreras entre hilos. **No sale a internet: el YouTube de la prueba es simulado.**
+`tests/ui_test.c` corre la app entera sin consola, con el teclado en pantalla y la página
+del celular, y deja capturas (artefacto `capturas`).
 
 ## Referencias
 
@@ -275,6 +327,12 @@ stubs de las funciones `sce*` y verifica, sin consola:
   código de OliSe Player, todos GPL-3.0-or-later. La plantilla además aporta el
   arranque y `libc.prx` del `eboot.bin`. Por eso la app compilada queda bajo
   GPL-3.0-or-later.
+- `src/net/` queda bajo GPL-3.0-or-later (`src/net/LICENSE`). `yt/` es el cliente de
+  YouTube de miami-ytradio (de youtube-tv, BlackBearReloaded), con los cambios anotados en
+  cada archivo; `radio_*` e `icy_metadata.*` son de ProsperoRadio; `console_curl.*`, de
+  ps5-native-app-boilerplate. `third_party/yyjson/` es MIT (su `LICENSE`).
+- libcurl (curl), OpenSSL (Apache-2.0), zlib, zstd y libpsl, enlazados desde los paquetes de
+  pacbrew.
 - `third_party/dr_wav.h`, `dr_mp3.h`, `dr_flac.h` (mackron/dr_libs): dominio público
   o MIT-0, a elección.
 - `third_party/font8x8_basic.h`, `font8x8_ext_latin.h` (dhepper/font8x8): dominio

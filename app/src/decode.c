@@ -36,8 +36,9 @@
 #include "audio.h"
 #include "formats.h"
 #include "mp4.h"
+#include "webm.h"
 
-enum { K_WAV = 1, K_MP3, K_FLAC, K_M4A, K_ADTS, K_VORBIS, K_OPUS };   /* 0 = "no reconocido" en sniff() */
+enum { K_WAV = 1, K_MP3, K_FLAC, K_M4A, K_ADTS, K_VORBIS, K_OPUS, K_WEBM };   /* 0 = "no reconocido" en sniff() */
 
 #define CHUNK 1024u     /* frames decodificados por lectura */
 #define PEND  5760u     /* frames de un paquete: 120 ms de Opus, el mas largo de todos */
@@ -51,8 +52,9 @@ struct dec {
 
     /* AAC (M4A o ADTS), Vorbis y Opus entregan paquetes de largo variable:
      * cada uno se deja en pend[], ya con los canales en orden WAVE. */
-    FILE            *f;
+    io_t            *io;
     mp4_t            mp4;
+    webm_t           webm;
     uint32_t         mp4_i;
     NeAACDecHandle   aac;
     OggVorbis_File  *vf;
@@ -109,22 +111,23 @@ static void pend_put(dec_t *d, const float *src, unsigned n, int ch, const unsig
 /* Un paquete AAC en buf. Devuelve los bytes, 0 al final. */
 static unsigned aac_packet(dec_t *d, unsigned char *buf) {
     if (d->kind == K_M4A) {
-        if (d->mp4_i >= d->mp4.n) return 0;
+        while (d->mp4_i >= d->mp4.n) {
+            if (!d->io->net || !mp4_more(&d->mp4, d->io)) return 0;
+            d->mp4_i = 0;
+        }
         const mp4_sample *s = &d->mp4.s[d->mp4_i++];
         if (s->size == 0 || s->size > AAC_IN) return 1;       /* roto: que falle el decodificador */
-        if (fseeko(d->f, (off_t)s->off, SEEK_SET) != 0) return 0;
-        return fread(buf, 1, s->size, d->f) == s->size ? s->size : 0;
+        if (io_seek(d->io, (int64_t)s->off, SEEK_SET) != 0) return 0;
+        return io_read(d->io, buf, s->size) == s->size ? s->size : 0;
     }
     /* ADTS: cabecera de 7 bytes con el largo; si se pierde el sincronismo, buscarlo */
-    if (fread(buf, 1, 7, d->f) != 7) return 0;
+    if (io_read(d->io, buf, 7) != 7) return 0;
     for (;;) {
         const unsigned len = (unsigned)(buf[3] & 3) << 11 | (unsigned)buf[4] << 3 | buf[5] >> 5;
         if (buf[0] == 0xFF && (buf[1] & 0xF6) == 0xF0 && len > 7 && len <= AAC_IN)
-            return fread(buf + 7, 1, len - 7, d->f) == len - 7 ? len : 0;
+            return io_read(d->io, buf + 7, len - 7) == len - 7 ? len : 0;
         memmove(buf, buf + 1, 6);
-        int c = fgetc(d->f);
-        if (c == EOF) return 0;
-        buf[6] = (unsigned char)c;
+        if (io_read(d->io, buf + 6, 1) != 1) return 0;
     }
 }
 
@@ -193,19 +196,42 @@ static int ogg_next(dec_t *d, ogg_packet *op) {
         while ((r = ogg_sync_pageout(&d->oy, &og)) != 1) {
             if (r < 0) continue;
             char *b = ogg_sync_buffer(&d->oy, 8192);
-            size_t got = b ? fread(b, 1, 8192, d->f) : 0;
+            size_t got = b ? io_read(d->io, b, d->io->live ? 1024 : 8192) : 0;
             if (got == 0) return 0;
             ogg_sync_wrote(&d->oy, (long)got);
         }
         if (!d->ogg_on) { ogg_stream_init(&d->os, ogg_page_serialno(&og)); d->ogg_on = 1; }
+        /* una radio empieza otra pista en cada cancion */
+        else if (d->io->live && ogg_page_bos(&og)) ogg_stream_reset_serialno(&d->os, ogg_page_serialno(&og));
         ogg_stream_pagein(&d->os, &og);        /* ignora las paginas de otras pistas */
     }
 }
 
-static int opus_next(dec_t *d) {
+/* El siguiente paquete Opus: de un Ogg o de un WebM. */
+static int opus_packet(dec_t *d, const unsigned char **p, size_t *n) {
+    if (d->kind == K_WEBM) {
+        if (!webm_next(&d->webm, d->io, 0)) return 0;
+        *p = d->webm.b, *n = d->webm.n;
+        return 1;
+    }
     ogg_packet op;
-    while (d->opus_left > 0 && ogg_next(d, &op)) {
-        int n = opus_multistream_decode_float(d->opus, op.packet, (opus_int32)op.bytes, d->pend, (int)PEND, 0);
+    if (!ogg_next(d, &op)) return 0;
+    *p = op.packet, *n = (size_t)op.bytes;
+    return 1;
+}
+
+static int opus_next(dec_t *d) {
+    const unsigned char *p;
+    size_t len;
+    while (d->opus_left > 0 && opus_packet(d, &p, &len)) {
+        if (len >= 8 && !memcmp(p, "OpusTags", 8)) continue;
+        if (len >= 19 && !memcmp(p, "OpusHead", 8)) {       /* otra cancion de la radio */
+            if (p[9] != d->ch) return 0;
+            opus_multistream_decoder_ctl(d->opus, OPUS_RESET_STATE);
+            d->opus_skip = p[10] | (unsigned)p[11] << 8;
+            continue;
+        }
+        int n = opus_multistream_decode_float(d->opus, p, (opus_int32)len, d->pend, (int)PEND, 0);
         if (n < 0) {
             if (++d->bad > 100) return 0;
             continue;
@@ -245,15 +271,12 @@ static unsigned pend_read(dec_t *d, float *dst, unsigned frames, int (*next)(dec
 
 /* ------------------------------------------------------------- apertura */
 
-static size_t vf_read(void *p, size_t sz, size_t n, void *f) { return fread(p, sz, n, f); }
-static int    vf_seek(void *f, ogg_int64_t off, int wh)      { return fseeko(f, (off_t)off, wh); }
-static int    vf_close(void *f)                              { return fclose(f); }
-static long   vf_tell(void *f)                               { return (long)ftello(f); }
+static size_t vf_read(void *p, size_t sz, size_t n, void *io) { return sz ? io_read(io, p, sz * n) / sz : 0; }
+static int    vf_seek(void *io, ogg_int64_t off, int wh)      { return io_seek(io, off, wh); }
+static long   vf_tell(void *io)                               { return (long)io_tell(io); }
 
-static int open_aac(dec_t *d, const char *path, long skip, char *err, int errlen) {
-    d->f = fopen(path, "rb");
-    if (!d->f) { snprintf(err, errlen, "no se puede abrir (errno %d)", errno); return -1; }
-    if (d->kind == K_M4A && mp4_open(&d->mp4, d->f, err, errlen) != 0) return -1;
+static int open_aac(dec_t *d, long skip, char *err, int errlen) {
+    if (d->kind == K_M4A && mp4_open(&d->mp4, d->io, err, errlen) != 0) return -1;
     d->aac = NeAACDecOpen();
     if (!d->aac) { snprintf(err, errlen, "sin memoria"); return -1; }
     NeAACDecConfigurationPtr c = NeAACDecGetCurrentConfiguration(d->aac);
@@ -268,10 +291,10 @@ static int open_aac(dec_t *d, const char *path, long skip, char *err, int errlen
         rc = NeAACDecInit2(d->aac, d->mp4.asc, d->mp4.asc_n, &rate, &ch);
     } else {
         unsigned char in[AAC_IN];
-        fseek(d->f, skip, SEEK_SET);
+        io_seek(d->io, skip, SEEK_SET);
         unsigned n = aac_packet(d, in);
         rc = n ? NeAACDecInit(d->aac, in, n, &rate, &ch) : -1;
-        fseek(d->f, skip, SEEK_SET);
+        io_seek(d->io, skip, SEEK_SET);
     }
     /* Los canales y la frecuencia reales (HE-AAC duplica la frecuencia, y el
      * estereo parametrico los canales) los da el primer paquete decodificado. */
@@ -280,13 +303,12 @@ static int open_aac(dec_t *d, const char *path, long skip, char *err, int errlen
     return 0;
 }
 
-static int open_vorbis(dec_t *d, const char *path, char *err, int errlen) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { snprintf(err, errlen, "no se puede abrir (errno %d)", errno); return -1; }
+static int open_vorbis(dec_t *d, char *err, int errlen) {
     d->vf = calloc(1, sizeof *d->vf);
-    if (!d->vf || ov_open_callbacks(f, d->vf, NULL, 0, (ov_callbacks){ vf_read, vf_seek, vf_close, vf_tell }) != 0) {
+    /* de la red, sin "seek": si puede ir al final, vorbisfile va a buscar el largo */
+    const ov_callbacks cb = { vf_read, d->io->net ? NULL : vf_seek, NULL, d->io->net ? NULL : vf_tell };
+    if (!d->vf || ov_open_callbacks(d->io, d->vf, NULL, 0, cb) != 0) {
         free(d->vf); d->vf = NULL;
-        fclose(f);
         snprintf(err, errlen, "OGG Vorbis no valido");
         return -1;
     }
@@ -299,13 +321,14 @@ static int open_vorbis(dec_t *d, const char *path, char *err, int errlen) {
 }
 
 /* La posicion de la ultima pagina de la pista: ahi dice cuantos frames hay. */
-static uint64_t opus_last_granule(FILE *f, int serial) {
-    static unsigned char b[65536];
+static uint64_t opus_last_granule(io_t *io, int serial) {
+    enum { N = 65536 };
+    unsigned char *b = malloc(N);
     uint64_t g = 0;
-    if (fseeko(f, 0, SEEK_END) != 0) return 0;
-    off_t end = ftello(f), at = end > (off_t)sizeof b ? end - (off_t)sizeof b : 0;
-    fseeko(f, at, SEEK_SET);
-    size_t n = fread(b, 1, sizeof b, f);
+    if (!b || io_seek(io, 0, SEEK_END) != 0) { free(b); return 0; }
+    const int64_t end = io_tell(io);
+    io_seek(io, end > N ? end - N : 0, SEEK_SET);
+    size_t n = io_read(io, b, N);
     for (size_t i = 0; i + 27 <= n; i++) {
         if (memcmp(b + i, "OggS", 4) != 0) continue;
         uint64_t v = 0;
@@ -313,44 +336,79 @@ static uint64_t opus_last_granule(FILE *f, int serial) {
         const uint32_t s = b[i + 14] | (uint32_t)b[i + 15] << 8 | (uint32_t)b[i + 16] << 16 | (uint32_t)b[i + 17] << 24;
         if ((int)s == serial && v != UINT64_MAX) g = v;
     }
-    rewind(f);
+    free(b);
     return g;
 }
 
-static int open_opus(dec_t *d, const char *path, char *err, int errlen) {
-    d->f = fopen(path, "rb");
-    if (!d->f) { snprintf(err, errlen, "no se puede abrir (errno %d)", errno); return -1; }
-    ogg_packet op;
-    if (!ogg_next(d, &op) || op.bytes < 19 || memcmp(op.packet, "OpusHead", 8) != 0) goto bad;
-    const unsigned char *h = op.packet;
+/* La cabecera OpusHead (RFC 7845, 5.1): crea el decodificador. */
+static int opus_head(dec_t *d, const unsigned char *h, size_t n) {
+    if (n < 19 || memcmp(h, "OpusHead", 8) != 0) return -1;
     d->ch = h[9];
     d->rate = 48000;                                /* Opus siempre decodifica a 48 kHz */
     d->opus_skip = h[10] | (unsigned)h[11] << 8;
     const int gain = (int16_t)(h[16] | h[17] << 8);
     int streams = 1, coupled = d->ch - 1;
     unsigned char map[DEC_MAX_CH] = { 0, 1 };
-    if (d->ch < 1 || d->ch > DEC_MAX_CH) goto bad;
+    if (d->ch < 1 || d->ch > DEC_MAX_CH) return -1;
     if (h[18] == 0) {
-        if (d->ch > 2) goto bad;
+        if (d->ch > 2) return -1;
     } else {
-        if (op.bytes < 21 + d->ch) goto bad;
+        if (n < 21u + (unsigned)d->ch) return -1;
         streams = h[19], coupled = h[20];
         memcpy(map, h + 21, (size_t)d->ch);
     }
     int e = 0;
     d->opus = opus_multistream_decoder_create(48000, d->ch, streams, coupled, map, &e);
-    if (!d->opus || !ogg_next(d, &op)) goto bad;    /* el segundo paquete son las etiquetas */
+    if (!d->opus) return -1;
     opus_multistream_decoder_ctl(d->opus, OPUS_SET_GAIN(gain));
-    const off_t here = ftello(d->f);
-    const uint64_t g = opus_last_granule(d->f, (int)d->os.serialno);
-    fseeko(d->f, here, SEEK_SET);
-    d->total = g > d->opus_skip ? g - d->opus_skip : 0;
-    d->opus_left = d->total ? d->total : UINT64_MAX;
+    d->opus_left = UINT64_MAX;
     return 0;
-bad:
-    snprintf(err, errlen, "Opus no valido o de un tipo no soportado");
-    return -1;
 }
+
+static int open_opus(dec_t *d, char *err, int errlen) {
+    ogg_packet op;
+    if (!ogg_next(d, &op) || opus_head(d, op.packet, (size_t)op.bytes) != 0 || !ogg_next(d, &op)) {
+        snprintf(err, errlen, "Opus no valido o de un tipo no soportado");    /* el segundo paquete son las etiquetas */
+        return -1;
+    }
+    if (d->io->net) return 0;
+    const int64_t here = io_tell(d->io);
+    const uint64_t g = opus_last_granule(d->io, (int)d->os.serialno);
+    io_seek(d->io, here, SEEK_SET);
+    d->total = g > d->opus_skip ? g - d->opus_skip : 0;
+    if (d->total) d->opus_left = d->total;
+    return 0;
+}
+
+static int open_webm(dec_t *d, char *err, int errlen) {
+    if (!webm_next(&d->webm, d->io, 1)) { snprintf(err, errlen, "WebM no valido"); return -1; }
+    if (!d->webm.track) {
+        snprintf(err, errlen, "WebM con un audio no soportado (%s)", d->webm.codec[0] ? d->webm.codec : "sin audio");
+        return -1;
+    }
+    if (opus_head(d, d->webm.head, d->webm.head_n) != 0) { snprintf(err, errlen, "Opus no valido en el WebM"); return -1; }
+    d->total = (uint64_t)(d->webm.seconds * 48000);
+    return 0;
+}
+
+/* dr_libs, leyendo del io_t */
+static size_t       dr_read(void *io, void *p, size_t n) { return io_read(io, p, n); }
+/* dr_mp3 pide 64 KB de una vez: en una radio de 64 kbps serian 8 segundos parado. */
+static size_t       mp3_read(void *io, void *p, size_t n) {
+    return io_read(io, p, ((io_t *)io)->live && n > 2048 ? 2048 : n);
+}
+static drwav_bool32 wav_seek(void *io, int off, drwav_seek_origin o) {
+    return io_seek(io, off, o == DRWAV_SEEK_SET ? SEEK_SET : o == DRWAV_SEEK_CUR ? SEEK_CUR : SEEK_END) == 0;
+}
+static drwav_bool32 wav_tell(void *io, drwav_int64 *at) { *at = io_tell(io); return *at >= 0; }
+static drmp3_bool32 mp3_seek(void *io, int off, drmp3_seek_origin o) {
+    return io_seek(io, off, o == DRMP3_SEEK_SET ? SEEK_SET : o == DRMP3_SEEK_CUR ? SEEK_CUR : SEEK_END) == 0;
+}
+static drmp3_bool32 mp3_tell(void *io, drmp3_int64 *at) { *at = io_tell(io); return *at >= 0; }
+static drflac_bool32 flac_seek(void *io, int off, drflac_seek_origin o) {
+    return io_seek(io, off, o == DRFLAC_SEEK_SET ? SEEK_SET : o == DRFLAC_SEEK_CUR ? SEEK_CUR : SEEK_END) == 0;
+}
+static drflac_bool32 flac_tell(void *io, drflac_int64 *at) { *at = io_tell(io); return *at >= 0; }
 
 static unsigned raw_read(dec_t *d, float *dst, unsigned frames) {
     switch (d->kind) {
@@ -360,7 +418,8 @@ static unsigned raw_read(dec_t *d, float *dst, unsigned frames) {
         case K_M4A:
         case K_ADTS:   return pend_read(d, dst, frames, aac_next);
         case K_VORBIS: return pend_read(d, dst, frames, vorbis_next);
-        case K_OPUS:   return pend_read(d, dst, frames, opus_next);
+        case K_OPUS:
+        case K_WEBM:   return pend_read(d, dst, frames, opus_next);
     }
     return 0;
 }
@@ -389,21 +448,18 @@ static int unsupported(char *err, int errlen, const char *what) {
  * "....ftypisom"). Devuelve K_* o -1 si es un formato conocido pero no
  * soportado (con el mensaje en err), o 0 si no se reconoce. En *skip queda
  * donde empieza el audio despues de una etiqueta ID3. */
-static int sniff(const char *path, long *skip, char *err, int errlen) {
+static int sniff(io_t *io, long *skip, char *err, int errlen) {
     unsigned char h[320] = { 0 };
     *skip = 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) { snprintf(err, errlen, "no se puede abrir (errno %d)", errno); return -1; }
-    size_t got = fread(h, 1, sizeof h, f);
+    size_t got = io_read(io, h, sizeof h);
     int id3 = 0;
     if (got >= 10 && !memcmp(h, "ID3", 3)) {        /* MP3, o AAC con etiqueta ID3 delante */
         id3 = 1;
         *skip = 10 + ((long)(h[6] & 127) << 21 | (long)(h[7] & 127) << 14 | (long)(h[8] & 127) << 7 | (h[9] & 127));
         memset(h, 0, sizeof h);
-        fseek(f, *skip, SEEK_SET);
-        got = fread(h, 1, sizeof h, f);
+        io_seek(io, *skip, SEEK_SET);
+        got = io_read(io, h, sizeof h);
     }
-    fclose(f);
     if (h[0] == 0xFF && (h[1] & 0xF6) == 0xF0) return K_ADTS;     /* "layer 0" no existe en MP3 */
     if (id3) return K_MP3;
     if (got < 4) { snprintf(err, errlen, "archivo vacio o muy corto"); return -1; }
@@ -411,6 +467,7 @@ static int sniff(const char *path, long *skip, char *err, int errlen) {
     if (!memcmp(h, "fLaC", 4)) return K_FLAC;
     if (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0) return K_MP3;
     if (!memcmp(h + 4, "ftyp", 4)) return K_M4A;
+    if (!memcmp(h, "\x1a\x45\xdf\xa3", 4)) return K_WEBM;
     if (!memcmp(h, "OggS", 4)) {
         const unsigned char *p = h + 27 + h[26];     /* el primer paquete dice que codec es */
         if (!memcmp(p, "\x01vorbis", 7)) return K_VORBIS;
@@ -425,6 +482,31 @@ static int sniff(const char *path, long *skip, char *err, int errlen) {
     return 0;
 }
 
+/* Una radio empieza por la mitad de un paquete, asi que no hay firma: es AAC
+ * si hay cabeceras ADTS seguidas (cada una dice donde esta la otra); si no,
+ * MP3, que se sincroniza solo (dr_mp3). */
+static int sniff_live(io_t *io, long *skip) {
+    enum { N = 12288 };
+    unsigned char *b = malloc(N);
+    int kind = K_MP3;
+    if (!b) return kind;
+    io_seek(io, 0, SEEK_SET);
+    const size_t n = io_read(io, b, N);
+    for (size_t i = 0; i + 7 <= n && kind == K_MP3; i++) {
+        size_t at = i;
+        int ok = 0;
+        while (at + 7 <= n && b[at] == 0xFF && (b[at + 1] & 0xF6) == 0xF0) {
+            const size_t len = (size_t)(b[at + 3] & 3) << 11 | (size_t)b[at + 4] << 3 | b[at + 5] >> 5;
+            if (len <= 7) break;
+            ok++;
+            at += len;
+        }
+        if (ok >= 4) { kind = K_ADTS; *skip = (long)i; }
+    }
+    free(b);
+    return kind;
+}
+
 static int kind_by_ext(const char *path) {
     size_t n = strlen(path);
     if (n >= 4 && !strcasecmp(path + n - 4, ".wav"))  return K_WAV;
@@ -434,18 +516,27 @@ static int kind_by_ext(const char *path) {
 }
 
 dec_t *dec_open(const char *path, char *err, int errlen) {
+    io_t *io = io_open_file(path);
+    if (!io) { snprintf(err, errlen, "no se puede abrir (errno %d)", errno); return NULL; }
+    return dec_open_io(io, path, err, errlen);
+}
+
+dec_t *dec_open_io(io_t *io, const char *name, char *err, int errlen) {
     long skip = 0;
-    int kind = sniff(path, &skip, err, errlen);
-    if (kind < 0) return NULL;
-    if (kind == 0) kind = kind_by_ext(path);    /* MP3 sin ID3 que no empieza en un frame */
+    int kind = sniff(io, &skip, err, errlen);
+    if (kind < 0) { io_close(io); return NULL; }
+    if (io->live && (kind == 0 || kind == K_ADTS || (kind == K_MP3 && !skip))) kind = sniff_live(io, &skip);
+    if (kind == 0) kind = kind_by_ext(name);    /* MP3 sin ID3 que no empieza en un frame */
+    io_seek(io, 0, SEEK_SET);
 
     dec_t *d = calloc(1, sizeof *d);
-    if (!d) { snprintf(err, errlen, "sin memoria"); return NULL; }
+    if (!d) { io_close(io); snprintf(err, errlen, "sin memoria"); return NULL; }
+    d->io = io;
+    d->kind = kind;
 
     if (kind == K_WAV) {
-        d->kind = K_WAV;
         d->wav = malloc(sizeof *d->wav);
-        if (!d->wav || !drwav_init_file(d->wav, path, NULL)) {
+        if (!d->wav || !drwav_init(d->wav, dr_read, wav_seek, io->net ? NULL : wav_tell, io, NULL)) {
             free(d->wav); d->wav = NULL;
             snprintf(err, errlen, "WAV no valido o formato no soportado");
             goto fail;
@@ -454,9 +545,9 @@ dec_t *dec_open(const char *path, char *err, int errlen) {
         d->rate = d->wav->sampleRate;
         d->total = d->wav->totalPCMFrameCount;
     } else if (kind == K_MP3) {
-        d->kind = K_MP3;
         d->mp3 = malloc(sizeof *d->mp3);
-        if (!d->mp3 || !drmp3_init_file(d->mp3, path, NULL)) {
+        /* sin "tell" no busca etiquetas al final del archivo (de la red seria otro pedido) */
+        if (!d->mp3 || !drmp3_init(d->mp3, mp3_read, mp3_seek, io->net ? NULL : mp3_tell, NULL, io, NULL)) {
             free(d->mp3); d->mp3 = NULL;
             snprintf(err, errlen, "MP3 no valido");
             goto fail;
@@ -465,21 +556,19 @@ dec_t *dec_open(const char *path, char *err, int errlen) {
         d->rate = d->mp3->sampleRate;
         d->total = 0;   /* drmp3_get_pcm_frame_count decodifica todo: no vale la pena */
     } else if (kind == K_FLAC) {
-        d->kind = K_FLAC;
-        d->flac = drflac_open_file(path, NULL);
+        d->flac = drflac_open(dr_read, flac_seek, io->net ? NULL : flac_tell, io, NULL);
         if (!d->flac) { snprintf(err, errlen, "FLAC no valido"); goto fail; }
         d->ch = d->flac->channels;
         d->rate = d->flac->sampleRate;
         d->total = d->flac->totalPCMFrameCount;
     } else if (kind == K_M4A || kind == K_ADTS) {
-        d->kind = kind;
-        if (open_aac(d, path, skip, err, errlen) != 0) goto fail;
+        if (open_aac(d, skip, err, errlen) != 0) goto fail;
     } else if (kind == K_VORBIS) {
-        d->kind = K_VORBIS;
-        if (open_vorbis(d, path, err, errlen) != 0) goto fail;
+        if (open_vorbis(d, err, errlen) != 0) goto fail;
     } else if (kind == K_OPUS) {
-        d->kind = K_OPUS;
-        if (open_opus(d, path, err, errlen) != 0) goto fail;
+        if (open_opus(d, err, errlen) != 0) goto fail;
+    } else if (kind == K_WEBM) {
+        if (open_webm(d, err, errlen) != 0) goto fail;
     } else {
         snprintf(err, errlen, "formato no reconocido (se aceptan " FMT_NAMES ")");
         goto fail;
@@ -506,13 +595,14 @@ void dec_close(dec_t *d) {
     if (d->wav)  { drwav_uninit(d->wav); free(d->wav); }
     if (d->mp3)  { drmp3_uninit(d->mp3); free(d->mp3); }
     if (d->flac) drflac_close(d->flac);
-    if (d->vf)   { ov_clear(d->vf); free(d->vf); }          /* cierra su archivo */
+    if (d->vf)   { ov_clear(d->vf); free(d->vf); }
     if (d->opus) opus_multistream_decoder_destroy(d->opus);
     if (d->aac)  NeAACDecClose(d->aac);
     if (d->ogg_on) ogg_stream_clear(&d->os);
     ogg_sync_clear(&d->oy);                                 /* con ceros no hace nada */
     mp4_free(&d->mp4);
-    if (d->f)    fclose(d->f);
+    webm_free(&d->webm);
+    io_close(d->io);
     free(d);
 }
 
@@ -561,7 +651,8 @@ const char *dec_kind(const dec_t *d) {
         case K_M4A:    return "M4A (AAC)";
         case K_ADTS:   return "AAC";
         case K_VORBIS: return "OGG Vorbis";
-        case K_OPUS:   return "Opus";
+        case K_OPUS:
+        case K_WEBM:   return "Opus";
         case K_MP3:  return "MP3";
         case K_FLAC: return "FLAC";
     }

@@ -1,16 +1,20 @@
 /* Surround Test - decodificacion y resampleo. WAV, AIFF, MP3 y FLAC con
- * dr_libs; AAC (M4A y ADTS) con faad2; Vorbis y Opus con las de Xiph. Resampleo
+ * dr_libs; AAC (M4A y ADTS) con faad2; Vorbis y Opus (Ogg y WebM) con las de Xiph. Resampleo
  * lineal a 48 kHz (sceAudioOut solo se usa a 48000 en todo el codigo de
  * referencia: SDL_ps5audio.c fuerza spec.freq = 48000). */
 #pragma once
 
 #include <stdint.h>
 
+#include "io.h"
+
 #define DEC_MAX_CH 8
 
 typedef struct dec dec_t;
 
 dec_t   *dec_open(const char *path, char *err, int errlen);
+/* Lo mismo desde cualquier io_t (la red). Se queda con el io, aunque falle. */
+dec_t   *dec_open_io(io_t *io, const char *name, char *err, int errlen);
 void     dec_close(dec_t *d);
 
 /* Escribe hasta 'frames' frames intercalados de dec_channels(d) canales, ya a

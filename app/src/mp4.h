@@ -2,16 +2,18 @@
  * primera pista de audio. ISO/IEC 14496-12 (cajas) y 14496-14 (esds).
  *
  * Sirve para los M4A comunes (moov al principio o al final) y para los
- * fragmentados (moof), que es como bajan los de YouTube sin convertir.
+ * fragmentados (moof), que es como los manda YouTube. De la red (io->net) los
+ * fragmentos se leen de a uno, a medida que hacen falta (mp4_more).
  * Todo lo que se lee del archivo se controla contra el largo de su caja.
  */
 #pragma once
 
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
-#include <sys/types.h>
+
+#include "io.h"
 
 typedef struct { uint64_t off; uint32_t size; } mp4_sample;
 
@@ -23,6 +25,8 @@ typedef struct {
     double      seconds;        /* 0 = desconocido */
     uint32_t    track_id, trex_size;
     char        codec[5];
+    uint64_t    at;             /* la proxima caja sin leer */
+    int         found;          /* ya aparecio la pista de audio */
 } mp4_t;
 
 #define MP4_MAX_BOX     (64u << 20)     /* un moov o moof mas grande no es musica */
@@ -221,34 +225,34 @@ static inline int mp4_moof(mp4_t *m, const uint8_t *b, size_t bn, uint64_t at) {
     return 0;
 }
 
-static inline int mp4_open(mp4_t *m, FILE *f, char *err, int errlen) {
-    memset(m, 0, sizeof *m);
-    uint64_t at = 0;
-    int found = 0;
-    for (;;) {
+/* Lee cajas desde m->at y agrega sus paquetes. Con 'one' vuelve apenas hay
+ * alguno; sin 'one', recorre todo el archivo. 0 = ok (aunque no haya mas). */
+static inline int mp4_scan(mp4_t *m, io_t *io, int one) {
+    while (!(one && m->n)) {
         uint8_t h[16];
-        if (fseeko(f, (off_t)at, SEEK_SET) != 0 || fread(h, 1, 8, f) != 8) break;
+        const uint64_t at = m->at;
+        if (io_seek(io, (int64_t)at, SEEK_SET) != 0 || io_read(io, h, 8) != 8) break;
         uint64_t size = mp4_u32(h), head = 8;
         if (size == 1) {
-            if (fread(h + 8, 1, 8, f) != 8) break;
+            if (io_read(io, h + 8, 8) != 8) break;
             size = mp4_u64(h + 8);
             head = 16;
         }
         if (size < head) break;                 /* 0 = hasta el final: siempre es el mdat */
         const int moov = !memcmp(h + 4, "moov", 4), moof = !memcmp(h + 4, "moof", 4);
-        if ((moov && !found) || (moof && found)) {
+        if ((moov && !m->found) || (moof && m->found)) {
             if (size > MP4_MAX_BOX) break;
             const size_t bn = (size_t)(size - head);
             uint8_t *b = malloc(bn ? bn : 1);
-            if (!b || fread(b, 1, bn, f) != bn) { free(b); break; }
+            if (!b || io_read(io, b, bn) != bn) { free(b); break; }
             int rc = 0;
             if (moov) {
                 mp4_it it = { b, b + bn, "", NULL, 0 };
-                while (!found && mp4_step(&it))
+                while (!m->found && mp4_step(&it))
                     if (!memcmp(it.type, "trak", 4)) {
                         rc = mp4_trak(m, it.b, it.bn);
                         if (rc < 0) break;
-                        found = rc;
+                        m->found = rc;
                     }
                 size_t n, nx;
                 const uint8_t *mvex = mp4_find(b, bn, "mvex", &n);
@@ -258,7 +262,7 @@ static inline int mp4_open(mp4_t *m, FILE *f, char *err, int errlen) {
                         m->trex_size = mp4_u32(x.b + 16);
                 const uint8_t *mehd = mvex ? mp4_find(mvex, n, "mehd", &nx) : NULL;
                 const uint8_t *mvhd = mp4_find(b, bn, "mvhd", &n);
-                if (found && m->seconds <= 0 && mehd && nx >= 8 && mvhd && n >= 24) {
+                if (m->found && m->seconds <= 0 && mehd && nx >= 8 && mvhd && n >= 24) {
                     const uint32_t ts = mp4_u32(mvhd + (mvhd[0] == 1 ? 20 : 12));
                     const uint64_t dur = mehd[0] == 1 && nx >= 12 ? mp4_u64(mehd + 4) : mp4_u32(mehd + 4);
                     if (ts) m->seconds = (double)dur / ts;
@@ -267,12 +271,24 @@ static inline int mp4_open(mp4_t *m, FILE *f, char *err, int errlen) {
                 rc = mp4_moof(m, b, bn, at);
             }
             free(b);
-            if (rc < 0) { snprintf(err, (size_t)errlen, "sin memoria para el indice del M4A"); return -1; }
+            if (rc < 0) return -1;
         }
         if (at + size < at) break;
-        at += size;
+        m->at = at + size;
     }
-    if (!found) { snprintf(err, (size_t)errlen, "el MP4/M4A no tiene una pista de audio que se pueda leer"); return -1; }
+    return 0;
+}
+
+/* El siguiente fragmento, cuando se acabaron los paquetes. 0 = no hay mas. */
+static inline int mp4_more(mp4_t *m, io_t *io) {
+    m->n = 0;
+    return mp4_scan(m, io, 1) == 0 && m->n > 0;
+}
+
+static inline int mp4_open(mp4_t *m, io_t *io, char *err, int errlen) {
+    memset(m, 0, sizeof *m);
+    if (mp4_scan(m, io, io->net) != 0) { snprintf(err, (size_t)errlen, "sin memoria para el indice del M4A"); return -1; }
+    if (!m->found) { snprintf(err, (size_t)errlen, "el MP4/M4A no tiene una pista de audio que se pueda leer"); return -1; }
     if (!memcmp(m->codec, "alac", 4)) {
         snprintf(err, (size_t)errlen, "es un M4A sin perdida (ALAC), no soportado: convertilo a FLAC");
         return -1;

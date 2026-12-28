@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
         fuzz(p, tmp);
     }
     closedir(d);
-    if (done < 18) { printf("faltan archivos: %d\n", done); fails++; }
+    if (done < 21) { printf("faltan archivos: %d\n", done); fails++; }
     printf("formatos: %s (%d fallas)\n", fails ? "HAY FALLAS" : "todo bien", fails);
     return fails != 0;
 }

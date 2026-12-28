@@ -73,8 +73,6 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] App 0.5: confirmar que el escaner encuentra la musica sola (carpeta de datos y USB)
 - [ ] App 0.5: probar agregar y quitar carpetas del USB en la pagina Carpetas
 - [ ] App 0.5: si el escaner no responde, cargar music-scan.elf con PLDMGR y mandar status.txt
-- [ ] Controlar volumen de la radio
-- [ ] Arreglar radio encendiendose sola/error de deteccion de radio apagada
 - [ ] Disminuir volumen cuando habla presentador/compañero en vehiculo.
 - [ ] Mod v3: reiniciar la consola, cargar el elf nuevo y elegir el volumen en el menu (anotar el numero)
 - [ ] Mod v3: cerrar y reabrir el juego sin tocar PLDMGR y confirmar que el mod vuelve solo
@@ -89,8 +87,17 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Mod v4: elegir el numero de volumen predeterminado y pasarlo
 - [ ] App 0.7: confirmar que aparecen los temas de Portal 2 (si no, escaneo.txt dice por que)
 - [ ] Mod: revisar si la voz del locutor (otro emisor de la misma emisora) tambien debe sonar atras
+- [ ] Presets de volumen: Normal/ predeterminado: 45, baja 20, alta 80, max 100
+- [ ] Vibración del joystick, con canal de subwoofer
+- [ ] Navegador: probar Chromium PS5 1.0 en la consola (YouTube, video y sonido)
+- [ ] App 0.8: probar en la consola un video de YouTube y una radio (pagina En linea)
+- [ ] App 0.8: probar la pagina del celular (http://IP-PS5:8090)
+- [ ] App 0.8: si algo no suena, dejar la app abierta y mandar log.txt de /data/surround-test
+- [ ] Mod: volumen predeterminado 45 y botones de presets en la web (proxima version)
 
 ## Completadas
 
+- [x] Arreglar radio encendiendose sola/error de deteccion de radio apagada
+- [x] Controlar volumen de la radio
 - [x] Investigar viabilidad de solo convertir las canciones, no todo el audio
 - [x] Investigar la forma en la que se crean los mods para gta 6 de ps5

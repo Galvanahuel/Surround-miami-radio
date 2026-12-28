@@ -21,6 +21,7 @@
 
 #include "audio.h"
 #include "decode.h"
+#include "online.h"
 
 /* ------------------------------------------------------------------ sce */
 
@@ -236,6 +237,7 @@ static int  g_req_reopen;
 static int  g_req_play = -1;
 static int  g_req_next;
 static int  g_req_stop;
+static int  g_req_online;
 
 static char (*g_tracks)[AU_PATH_MAX];
 static int  g_ntracks;
@@ -243,11 +245,25 @@ static unsigned g_tracks_gen;      /* cambia con cada au_set_tracks */
 
 void au_get_cfg(au_cfg_t *c)        { pthread_mutex_lock(&g_mx); *c = g_cfg; pthread_mutex_unlock(&g_mx); }
 void au_set_cfg(const au_cfg_t *c)  { pthread_mutex_lock(&g_mx); g_cfg = *c; pthread_mutex_unlock(&g_mx); }
-void au_get_status(au_status_t *s)  { pthread_mutex_lock(&g_mx); *s = g_st; pthread_mutex_unlock(&g_mx); }
+void au_play_online(void)           { pthread_mutex_lock(&g_mx); g_req_online = 1; g_req_play = -1; g_req_stop = 0; pthread_mutex_unlock(&g_mx); }
+
+void au_get_status(au_status_t *s) {
+    pthread_mutex_lock(&g_mx);
+    *s = g_st;
+    pthread_mutex_unlock(&g_mx);
+    if (!s->online) return;
+    st_status_t o;              /* lo que suena lo sabe el otro hilo */
+    st_get(&o);
+    s->playing = o.state == ST_PLAYING;
+    snprintf(s->src, sizeof s->src, "%.159s", o.now[0] ? o.now : o.item.title);
+    snprintf(s->info, sizeof s->info, "%s", o.info);
+    s->pos_s = o.pos_s;
+    s->len_s = o.len_s;
+}
 void au_request_reopen(void)        { pthread_mutex_lock(&g_mx); g_req_reopen = 1; pthread_mutex_unlock(&g_mx); }
-void au_play(int i)                 { pthread_mutex_lock(&g_mx); g_req_play = i; g_req_stop = 0; pthread_mutex_unlock(&g_mx); }
+void au_play(int i)                 { pthread_mutex_lock(&g_mx); g_req_play = i; g_req_stop = g_req_online = 0; pthread_mutex_unlock(&g_mx); }
 void au_next(int dir)               { pthread_mutex_lock(&g_mx); g_req_next = dir; pthread_mutex_unlock(&g_mx); }
-void au_stop(void)                  { pthread_mutex_lock(&g_mx); g_req_stop = 1; g_req_play = -1; pthread_mutex_unlock(&g_mx); }
+void au_stop(void)                  { pthread_mutex_lock(&g_mx); g_req_stop = 1; g_req_play = -1; g_req_online = 0; pthread_mutex_unlock(&g_mx); }
 
 void au_set_tracks(char (*paths)[AU_PATH_MAX], int n) {
     pthread_mutex_lock(&g_mx);
@@ -417,6 +433,7 @@ static unsigned long t_auto_blk;
 static int      t_auto_ch;
 
 static dec_t   *t_dec;
+static int      t_online;              /* suena lo que entrega stream.c */
 static int      t_track = -1;
 static char     t_path[AU_PATH_MAX];   /* ruta de la pista actual */
 static unsigned t_gen;                 /* generacion de la lista que conoce el hilo */
@@ -450,8 +467,10 @@ static void track_close(void) {
     if (t_dec) { dec_close(t_dec); t_dec = NULL; }
     t_track = -1;
     t_path[0] = 0;
+    t_online = 0;
     pthread_mutex_lock(&g_mx);
     g_st.playing = 0;
+    g_st.online = 0;
     g_st.track = -1;
     g_st.pos_s = g_st.len_s = 0;
     snprintf(g_st.src, sizeof g_st.src, "nada");
@@ -507,11 +526,28 @@ static void track_open(int idx) {
     }
 }
 
-/* Llena lgb[canal_logico][frame] con el archivo. Devuelve 0 si termino. */
+static void online_open(void) {
+    track_close();
+    memset(t_dmid, 0, sizeof t_dmid);
+    memset(t_dside, 0, sizeof t_dside);
+    t_online = 1;
+    pthread_mutex_lock(&g_mx);
+    g_st.online = 1;
+    g_st.err[0] = 0;
+    pthread_mutex_unlock(&g_mx);
+}
+
+/* Llena lgb[canal_logico][frame] con el archivo, o con lo que llego de la red
+ * (lo que falta queda en silencio). Devuelve 0 si el archivo termino. */
 static int mix_file(const au_cfg_t *c, float lgb[AU_NCH][AU_GRAIN]) {
     static float in[AU_GRAIN * DEC_MAX_CH];
-    int ch = dec_channels(t_dec);
-    unsigned got = dec_read48k(t_dec, in, AU_GRAIN);
+    int ch;
+    unsigned got;
+    if (t_online) got = st_read(in, AU_GRAIN, &ch);
+    else {
+        ch = dec_channels(t_dec);
+        got = dec_read48k(t_dec, in, AU_GRAIN);
+    }
     if (got < AU_GRAIN) memset(in + (size_t)got * ch, 0, sizeof(float) * (AU_GRAIN - got) * (size_t)ch);
 
     int mode = ch > 2 ? MIX_ORIGINAL : c->mix_mode;
@@ -572,7 +608,7 @@ static int mix_file(const au_cfg_t *c, float lgb[AU_NCH][AU_GRAIN]) {
                 break;
         }
     }
-    return got == AU_GRAIN;
+    return t_online || got == AU_GRAIN;
 }
 
 static float next_signal_sample(int sig) {
@@ -661,17 +697,19 @@ static void *audio_thread(void *arg) {
 
     unsigned long blk = 0;
     while (!g_quit) {
-        int reopen, play, next, stop;
+        int reopen, play, next, stop, online;
         pthread_mutex_lock(&g_mx);
         c = g_cfg;
         reopen = g_req_reopen; g_req_reopen = 0;
         play = g_req_play;     g_req_play = -1;
         next = g_req_next;     g_req_next = 0;
         stop = g_req_stop;     g_req_stop = 0;
+        online = g_req_online; g_req_online = 0;
         pthread_mutex_unlock(&g_mx);
 
         if (reopen) port_open(&c);
         if (stop) track_close();
+        if (online) online_open();
         if (play >= 0) { t_bad = 0; track_open(play); }
         if (next && t_track >= 0) { t_bad = 0; track_open(t_track + next); }
 
@@ -710,7 +748,7 @@ static void *audio_thread(void *arg) {
             /* La musica se pausa (no se decodifica) mientras dura la prueba. */
             mix_test(&c, nch, ph, padb, &tone_now, testing);
         } else {
-            if (t_dec) {
+            if (t_dec || t_online) {
                 ended = !mix_file(&c, lgb);
                 if (c.pad_mode != PAD_OFF) {
                     /* Altavoz del mando: se toma la mezcla logica antes de las

@@ -20,6 +20,7 @@
 
 #include "../src/audio.h"
 #include "../src/decode.h"
+#include "../src/online.h"
 
 /* ------------------------------------------------------------ stubs sce */
 
@@ -115,6 +116,17 @@ static void record_main(const void *p) {
     }
     out_blocks++;
     pthread_mutex_unlock(&mx);
+}
+
+/* La red, de mentira: el "enlace" es un archivo de la PC (la de verdad se prueba
+ * en net_test.cpp). */
+io_t *net_open(const ol_item_t *item, const net_ctx_t *ctx, int *endless, char *what, size_t whatn, char *err, size_t errn) {
+    (void)ctx;
+    *endless = 0;
+    snprintf(what, whatn, "archivo");
+    io_t *io = io_open_file(item->ref);
+    if (!io) snprintf(err, errn, "no abre");
+    return io;
 }
 
 /* ------------------------------------------------------------- helpers */
@@ -326,6 +338,34 @@ int main(int argc, char **argv) {
         if (d) dec_close(d);
         remove(fake);
         remove(m4a);
+    }
+
+    puts("11) en linea: el mismo motor, leyendo del otro hilo");
+    {
+        ol_item_t it;
+        memset(&it, 0, sizeof it);
+        it.kind = OL_URL;
+        snprintf(it.ref, sizeof it.ref, "%s", tracks[1]);
+        c.fmt = AU_FMT_S16_8CH; c.mix_mode = MIX_ORIGINAL; c.pad_mode = PAD_OFF;
+        au_set_cfg(&c);
+        au_request_reopen();
+        wait_blocks(4);
+        check(st_start() == 0, "arranca el hilo");
+        st_play(&it);
+        au_play_online();
+        for (int i = 0; i < 2000; i++) { au_get_status(&st); if (st.online && st.playing && st.pos_s > 0.05) break; usleep(1000); }
+        capture(10);
+        for (int k = 0; k < AU_NCH; k++) {
+            char b[64]; snprintf(b, sizeof b, "indice %d", k);
+            check_near(mean(k), want8[k], 0.004, b);
+        }
+        st_stop();
+        au_stop();
+        wait_blocks(6);
+        capture(5);
+        check(rms(0) < 1e-6, "parar deja silencio");
+        au_get_status(&st);
+        check(!st.online, "el estado ya no dice que es en linea");
     }
 
     au_shutdown();

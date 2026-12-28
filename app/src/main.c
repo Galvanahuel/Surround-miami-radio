@@ -18,6 +18,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,8 @@
 #include "decode.h"
 #include "formats.h"
 #include "diag.h"
+#include "online.h"
+#include "phone.h"
 #include "video.h"
 #include "elevation/elevate_c.h"
 #include "walk.h"
@@ -39,7 +42,7 @@
 #include "../third_party/font8x8_basic.h"
 #include "../third_party/font8x8_ext_latin.h"
 
-#define APP_VERSION "0.7"
+#define APP_VERSION "0.8"
 /* Tiene que coincidir con titleId de sce_sys/param.json (el build lo revisa). */
 #define TITLE_ID    "PPSA99515"
 
@@ -804,8 +807,8 @@ static void poll_drives(void) {
 
 /* ------------------------------------------------------------ paginas */
 
-enum { PG_SPK, PG_MUSIC, PG_DIRS, PG_MIX, PG_PORT, PG_COUNT };
-static const char *k_pg_name[PG_COUNT] = { "Parlantes", "Música", "Carpetas", "Mezcla", "Puerto" };
+enum { PG_SPK, PG_MUSIC, PG_NET, PG_DIRS, PG_MIX, PG_PORT, PG_COUNT };
+static const char *k_pg_name[PG_COUNT] = { "Parlantes", "Música", "En línea", "Carpetas", "Mezcla", "Puerto" };
 
 static int  g_page;
 static int  g_fmt_view = AU_FMT_S16_8CH;   /* formato del puerto abierto (o el configurado) */
@@ -848,12 +851,26 @@ static int page_rows(int pg) {
     switch (pg) {
         case PG_SPK:   return AU_NCH + 1;      /* + el altavoz del mando */
         case PG_MUSIC: return g_ntracks;
+        case PG_NET:   return 0;               /* se maneja aparte: net_ui.h */
         case PG_DIRS:  return dir_rows();
         case PG_MIX:   return MX_ROWS;
         case PG_PORT:  return PT_ROWS;
     }
     return 0;
 }
+
+/* medidas de las paginas */
+#define LINE 34
+#define BODY 3
+#define SMALL 2
+#define LIST_Y 236
+#define LIST_ROWS 16
+
+static void row_bg(int i, int y, int selected);
+static void keep_visible(int pg, int rows, int visible);
+static void idle_forever(void);
+
+#include "net_ui.h"
 
 static int *active_map_rw(void) {
     return au_fmt_is_std(g_fmt_view) ? C.mapstd : C.map8;
@@ -863,6 +880,8 @@ static void on_button(int b) {
     int rows = page_rows(g_page);
     int *sel = &g_sel[g_page];
 
+    if (kb_on) { kb_button(b); return; }
+    if (g_page == PG_NET && b != B_L1 && b != B_R1) { nv_button(b); return; }
     switch (b) {
         case B_L1: g_page = (g_page + PG_COUNT - 1) % PG_COUNT; return;
         case B_R1: g_page = (g_page + 1) % PG_COUNT; return;
@@ -891,16 +910,16 @@ static void on_button(int b) {
         if (b == B_CROSS && g_ntracks) {
             C.tone_auto = 0; C.tone_phys = -1;   /* que la prueba no tape la musica */
             au_set_cfg(&C);
-            au_play(*sel);
-        } else if (b == B_CIRCLE) au_stop();
+            play_local(*sel);
+        } else if (b == B_CIRCLE) play_stop();
         else if (b == B_SQUARE) {
             scan_tracks();
             *sel = 0;
             g_scroll[PG_MUSIC] = 0;
             toast(g_can_list ? "Lista de música actualizada" : "Buscando música...");
         }
-        else if (b == B_L2) au_next(-1);
-        else if (b == B_R2) au_next(+1);
+        else if (b == B_L2) play_step(-1);
+        else if (b == B_R2) play_step(+1);
     } else if (g_page == PG_DIRS) {
         if (b == B_CROSS && rows) {
             int active;
@@ -971,12 +990,6 @@ static void on_button(int b) {
 }
 
 /* ------------------------------------------------------------- dibujo */
-
-#define LINE 34
-#define BODY 3
-#define SMALL 2
-#define LIST_Y 236
-#define LIST_ROWS 16
 
 static const char *output_name(unsigned o) {
     if (o & 0x01) return "primaria";
@@ -1114,7 +1127,7 @@ static void draw_page_music(const au_status_t *st) {
     fmt_time(pos, sizeof pos, st->pos_s);
     fmt_time(len, sizeof len, st->len_s);
     if (st->playing)
-        textf(40, LIST_Y - 6, SMALL, C_GREEN, "Sonando: %.55s  ·  %s  ·  %s / %s", st->src, st->info, pos,
+        textf(40, LIST_Y - 6, SMALL, C_GREEN, "Sonando: %s  ·  %s  ·  %s / %s", nv_show(st->src, 55), st->info, pos,
               st->len_s > 0 ? len : "--:--");
     else
         text(40, LIST_Y - 6, SMALL, C_DIM, "Nada sonando.");
@@ -1243,6 +1256,10 @@ static void draw_footer(void) {
     switch (g_page) {
         case PG_SPK:   h = "X: tono en el canal elegido   Cuadrado: recorrer todos   Círculo: parar"; break;
         case PG_MUSIC: h = "X: reproducir   Círculo: parar   Cuadrado: buscar de nuevo   L2/R2: pista anterior/siguiente"; break;
+        case PG_NET:
+            h = kb_on ? "" : nv_list ? "X: escuchar   Triángulo: favorito   Círculo: volver   Cuadrado: parar   L2/R2: anterior/siguiente"
+                                     : "X: elegir   Cuadrado: parar   L2/R2: anterior/siguiente";
+            break;
         case PG_DIRS:  h = "X: agregar o quitar la carpeta (con sus subcarpetas)   Cuadrado: buscar de nuevo"; break;
         case PG_MIX:   h = "Izq/Der: cambiar valor   X: silenciar canal / restablecer mapa"; break;
         case PG_PORT:  h = "Izq/Der: cambiar   X: ejecutar"; break;
@@ -1266,6 +1283,7 @@ static void draw(void) {
     switch (g_page) {
         case PG_SPK:   draw_page_spk(&st); break;
         case PG_MUSIC: draw_page_music(&st); break;
+        case PG_NET:   draw_page_net(); break;
         case PG_DIRS:  draw_page_dirs(); break;
         case PG_MIX:   draw_page_mix(&st); break;
         case PG_PORT:  draw_page_port(&st); break;
@@ -1320,6 +1338,16 @@ static void write_status(void) {
     sb_printf(&sb, "\n[musica]\n  %s pista %d: %s\n  %s  %.1f / %.1f s\n",
               st.playing ? "sonando" : "parada", st.track, st.src, st.info, st.pos_s, st.len_s);
     sb_printf(&sb, "  ultimo error: %s\n", st.err[0] ? st.err : "(ninguno)");
+    {
+        static st_status_t o;
+        st_get(&o);
+        sb_printf(&sb, "\n[en linea]\n  %s: %s (%s)\n  %s, %s, ahora \"%s\"\n", st_state_name(o.state), o.item.title,
+                  o.item.ref, o.what, o.info, o.now);
+        sb_printf(&sb, "  %.1f / %.1f s, adelantado %.1f s, cortes %u, error: %s\n", o.pos_s, o.len_s, o.buffer_s, o.cuts,
+                  o.err[0] ? o.err : "(ninguno)");
+        sb_printf(&sb, "  busqueda \"%s\": %d resultados, %s\n  celular: %s\n", nv_s.heading, nv_s.n,
+                  nv_s.err[0] ? nv_s.err : nv_s.busy ? "buscando" : "ok", nv_phone[0] ? nv_phone : "no atiende");
+    }
     sb_printf(&sb, "\n[config en uso]\n  formato %s, usuario %s (pendientes: %s, %s)\n",
               au_fmt_name(C.fmt), au_user_name(C.user_mode), au_fmt_name(g_pend_fmt), au_user_name(g_pend_user));
     sb_printf(&sb, "  senal %s, tono en %d, recorrido %d, mezcla %s, volumen %.2f, retardo %d ms\n",
@@ -1434,6 +1462,9 @@ int main(int argc, char *argv[]) {
     diag_step("au_start");
     int arc = au_start(&C);
     if (arc != 0) lg("no arranco el hilo de audio");
+    diag_step("en linea");
+    nv_init();
+    diag_step("audio al arrancar");
     SDL_Delay(300);      /* que el hilo de audio intente abrir el puerto */
     {
         au_status_t st;
@@ -1498,6 +1529,7 @@ int main(int argc, char *argv[]) {
         }
         poll_scanner();
         poll_drives();
+        nv_poll();
         vid_begin();
         draw();
         if (vid_end() != 0) {

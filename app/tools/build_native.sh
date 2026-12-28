@@ -8,6 +8,8 @@
 # OliSe Player: como archivos sueltos (libSDL2.a, libiconv.a, y los
 # decodificadores libfaad, libvorbis, libogg y libopus), porque su
 # pkg-config agrega -lSce* que el enlazador de la plantilla no resuelve.
+# libcurl si va por PACBREW_PACKAGES, con src/net/console_curl.c y el envoltorio
+# de fcntl, como indica docs/CURL.md de la plantilla.
 #
 # Necesita Linux o WSL con clang-18, lld-18, ninja, python3, git, curl y wget
 # (la lista de la plantilla: README.md, "Prerequisites").
@@ -57,7 +59,9 @@ make -C "$work" app \
     APP_PARAM=surround/sce_sys/param.json \
     APP_SCE_SYS=surround/sce_sys \
     APP_ASSETS= \
-    PACBREW_PACKAGES= \
+    PACBREW_PACKAGES=libcurl \
+    APP_WRAP_SYMBOLS=fcntl \
+    APP_INCLUDE_PATHS="surround/src surround/src/net" \
     PACBREW_INCLUDE_PATHS=include \
     PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a lib/libfaad.a lib/libvorbisfile.a lib/libvorbis.a lib/libogg.a lib/libopus.a" \
     APP_LAPY_HELPER=1 \
