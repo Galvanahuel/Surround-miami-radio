@@ -114,6 +114,17 @@ static int wait_for_(int ok) { return ok; }
 
 static st_status_t stream(void) { st_status_t s; st_get(&s); return s; }
 
+static void press(const char *key) {
+    for (int s = 0; s < 2; s++) for (int r = 0; r < 5; r++) for (int c = 0; c < 11; c++) {
+        if (strcmp(k_kb[s][r][c], key) != 0) continue;
+        if (kb_shift != s) on_button(B_L1);
+        while (kb_r != r) on_button(B_DOWN);
+        while (kb_c != c) on_button(B_RIGHT);
+        on_button(B_CROSS);
+        return;
+    }
+}
+
 /* Escribe con el teclado en pantalla, moviendose tecla por tecla. */
 static void type(const char *t) {
     while (*t) {
@@ -122,14 +133,7 @@ static void type(const char *t) {
         memcpy(ch, t, (size_t)len);
         t += len;
         if (ch[0] == ' ') { on_button(B_TRIANGLE); continue; }
-        for (int s = 0; s < 2; s++) for (int r = 0; r < 5; r++) for (int c = 0; c < 11; c++) {
-            if (strcmp(k_kb[s][r][c], ch) != 0) continue;
-            if (kb_shift != s) on_button(B_L1);
-            while (kb_r != r) on_button(B_DOWN);
-            while (kb_c != c) on_button(B_RIGHT);
-            on_button(B_CROSS);
-            s = r = 2, c = 11;
-        }
+        press(ch);
     }
 }
 

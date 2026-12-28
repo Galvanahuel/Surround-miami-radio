@@ -226,9 +226,12 @@ static inline int mp4_moof(mp4_t *m, const uint8_t *b, size_t bn, uint64_t at) {
 }
 
 /* Lee cajas desde m->at y agrega sus paquetes. Con 'one' vuelve apenas hay
- * alguno; sin 'one', recorre todo el archivo. 0 = ok (aunque no haya mas). */
+ * alguno; sin 'one', recorre todo el archivo. 0 = ok (aunque no haya mas).
+ * Antes de volver deja m->at pasando el mdat: despues de leer los paquetes ya
+ * no se puede ir a buscar su comienzo, si es una transmision. */
 static inline int mp4_scan(mp4_t *m, io_t *io, int one) {
-    while (!(one && m->n)) {
+    for (;;) {
+        const int ready = one && m->n;
         uint8_t h[16];
         const uint64_t at = m->at;
         if (io_seek(io, (int64_t)at, SEEK_SET) != 0 || io_read(io, h, 8) != 8) break;
@@ -238,7 +241,11 @@ static inline int mp4_scan(mp4_t *m, io_t *io, int one) {
             size = mp4_u64(h + 8);
             head = 16;
         }
-        if (size < head) break;                 /* 0 = hasta el final: siempre es el mdat */
+        if (size < head || at + size < at) break;   /* 0 = hasta el final: siempre es el mdat */
+        if (ready) {
+            if (!memcmp(h + 4, "mdat", 4)) m->at = at + size;
+            break;
+        }
         const int moov = !memcmp(h + 4, "moov", 4), moof = !memcmp(h + 4, "moof", 4);
         if ((moov && !m->found) || (moof && m->found)) {
             if (size > MP4_MAX_BOX) break;
@@ -273,7 +280,6 @@ static inline int mp4_scan(mp4_t *m, io_t *io, int one) {
             free(b);
             if (rc < 0) return -1;
         }
-        if (at + size < at) break;
         m->at = at + size;
     }
     return 0;

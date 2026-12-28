@@ -33,6 +33,8 @@ namespace
 // programa no hace falta que se identifique mas que esto.
 constexpr const char *kUserAgent = "HomebrewRadio/1.0";
 constexpr std::int64_t kPiece = 1024 * 1024;
+constexpr std::int64_t kSkip = 256 * 1024; // hasta aca, adelantarse leyendo sale mas barato que otro pedido
+constexpr std::size_t kHead = 128 * 1024;
 
 void put(char *out, std::size_t size, const std::string &text)
 {
@@ -49,9 +51,12 @@ struct RemoteFile
     std::string url;
     std::string user_agent;
     std::int64_t size = -1;
-    std::int64_t pos = 0;
+    std::int64_t pos = 0;   // lo proximo que se le entrega al decodificador
+    std::int64_t at = 0;    // lo proximo que manda el servidor
     std::int64_t piece = 0; // 0 = de corrido
+    std::string head;       // el comienzo: los decodificadores vuelven a leerlo
     bool opened = false;
+    bool whole = false; // el servidor ignora los rangos y manda todo desde cero
     bool moved = false; // este pedido ya trajo algo
     int fails = 0;
     std::string error;
@@ -154,16 +159,16 @@ bool RemoteFile::start()
             options.range = std::to_string(pos) + "-" + (last >= 0 ? std::to_string(last) : std::string());
         const bool answered = http.open(url, options);
         const long status = http.status();
-        if (answered && (status == 206 || (status == 200 && pos == 0)))
+        if (answered && (status == 206 || status == 200))
         {
+            at = status == 206 ? pos : 0;
+            whole = at != pos;
             opened = true;
             moved = false;
             return true;
         }
         error = http.error();
         http.close();
-        if (error.empty())
-            error = "el servidor no deja seguir desde la mitad";
         if (http_cancelled() || ++fails > 4 || status == 404)
             break;
         lg("descarga: %s en el byte %lld, intento %d", error.c_str(), static_cast<long long>(pos), fails);
@@ -177,21 +182,43 @@ bool RemoteFile::start()
 
 std::size_t RemoteFile::read(void *data, std::size_t want)
 {
+    char *out = static_cast<char *>(data);
     std::size_t got = 0;
     while (got < want && !(size >= 0 && pos >= size))
     {
+        if (pos < static_cast<std::int64_t>(head.size()))
+        {
+            const std::size_t n = std::min(want - got, head.size() - static_cast<std::size_t>(pos));
+            std::memcpy(out + got, head.data() + pos, n);
+            got += n;
+            pos += static_cast<std::int64_t>(n);
+            continue;
+        }
+        if (opened && (pos < at || (pos - at > kSkip && !whole)))
+            opened = false;
         if (!opened && !start())
         {
             io.failed = 1;
             break;
         }
-        const int n = http.read(static_cast<char *>(data) + got, want - got);
+        char skipped[4096];
+        const bool skipping = at < pos;
+        char *to = skipping ? skipped : out + got;
+        const std::size_t room =
+            skipping ? static_cast<std::size_t>(std::min<std::int64_t>(pos - at, sizeof skipped)) : want - got;
+        const int n = http.read(to, room);
         if (n > 0)
         {
-            got += static_cast<std::size_t>(n);
-            pos += n;
-            fails = 0;
-            moved = true;
+            if (at == static_cast<std::int64_t>(head.size()) && head.size() < kHead)
+                head.append(to, std::min(static_cast<std::size_t>(n), kHead - head.size()));
+            at += n;
+            if (!skipping)
+            {
+                got += static_cast<std::size_t>(n);
+                pos += n;
+                fails = 0;
+                moved = true;
+            }
             continue;
         }
         opened = false;
@@ -225,23 +252,8 @@ int file_seek(io_t *io, std::int64_t offset, int whence)
     }
     if (offset < 0 || (file->size >= 0 && offset > file->size))
         return -1;
-    if (offset == file->pos)
-        return 0;
-    // Un salto corto hacia adelante se lee y se tira: sale mas barato que otro pedido.
-    if (file->opened && offset > file->pos && offset - file->pos <= 256 * 1024)
-    {
-        char skip[4096];
-        while (file->pos < offset)
-        {
-            const std::int64_t left = offset - file->pos;
-            const std::size_t part = left < static_cast<std::int64_t>(sizeof skip) ? static_cast<std::size_t>(left) : sizeof skip;
-            if (file->read(skip, part) != part)
-                return -1;
-        }
-        return 0;
-    }
-    file->opened = false;
-    file->pos = offset;
+    file->pos = offset; // el pedido, si hace falta, al leer
+    file->io.failed = 0;
     return 0;
 }
 
