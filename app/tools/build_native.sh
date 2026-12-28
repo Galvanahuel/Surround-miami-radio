@@ -53,6 +53,20 @@ make -C "$work/surround/scanner" \
     OUTPUT="$work/surround/music-scan.elf"
 python3 "$work/tools/validate-loader-elf.py" "$work/surround/music-scan.elf"
 
+# 2c. La plantilla no enlaza la libc++ (std::string, que usa src/net/). Se
+#     agrega como ProsperoRadio (tools/prepare-opengl.sh): un archivo que le
+#     nombra al enlazador las bibliotecas del mismo SDK.
+sdk_lib="$work/.deps/native/ps5-payload-sdk/target/lib"
+builtins="$("$(command -v "${PS5_CLANG:-clang-18}")" --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
+{
+    echo 'GROUP ('
+    for library in "$sdk_lib/libunwind.a" "$sdk_lib/libc++abi.a" "$sdk_lib/libc++.a" "$builtins"; do
+        [[ -s $library ]] || { echo "error: falta $library" >&2; exit 2; }
+        printf '  "%s"\n' "$library"
+    done
+    echo ')'
+} > "$work/surround/libcxx.a"
+
 # 3. Compilar, enlazar, firmar y armar la carpeta.
 make -C "$work" app \
     APP_SOURCE_DIR=surround/src \
@@ -61,6 +75,7 @@ make -C "$work" app \
     APP_ASSETS= \
     PACBREW_PACKAGES=libcurl \
     APP_WRAP_SYMBOLS=fcntl \
+    APP_STATIC_ARCHIVES=surround/libcxx.a \
     APP_INCLUDE_PATHS="surround/src surround/src/net" \
     PACBREW_INCLUDE_PATHS=include \
     PACBREW_STATIC_ARCHIVES="lib/libSDL2.a lib/libiconv.a lib/libfaad.a lib/libvorbisfile.a lib/libvorbis.a lib/libogg.a lib/libopus.a" \
