@@ -70,7 +70,12 @@ jobs:
           retention-days: 7
 
       - name: Compilar la app (plantilla ps5-native-app-boilerplate)
-        run: make -C app
+        run: |
+          set -o pipefail
+          make -C app 2>&1 | tee compilar.log || {
+            echo "::error::$(grep -aE 'error|ERROR|undefined|FALTA|SIN MODULO|PROHIBIDO' compilar.log | cut -c1-300 | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          }
 
       - name: Subir la app
         uses: actions/upload-artifact@v4
