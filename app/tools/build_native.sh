@@ -59,6 +59,7 @@ python3 "$work/tools/validate-loader-elf.py" "$work/surround/music-scan.elf"
 sdk_lib="$work/.deps/native/ps5-payload-sdk/target/lib"
 builtins="$("$(command -v "${PS5_CLANG:-clang-18}")" --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
 {
+    printf 'SEARCH_DIR("%s")\n' "$sdk_lib"      # libc++ pide -lpthread por su cuenta
     echo 'GROUP ('
     for library in "$sdk_lib/libunwind.a" "$sdk_lib/libc++abi.a" "$sdk_lib/libc++.a" "$builtins"; do
         [[ -s $library ]] || { echo "error: falta $library" >&2; exit 2; }
