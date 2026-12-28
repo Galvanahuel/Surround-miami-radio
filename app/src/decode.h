@@ -10,6 +10,10 @@
 
 #define DEC_MAX_CH 8
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct dec dec_t;
 
 dec_t   *dec_open(const char *path, char *err, int errlen);
@@ -28,3 +32,7 @@ uint64_t    dec_total_frames(const dec_t *d);   /* en la frecuencia original; 0 
 uint64_t    dec_out_frames(const dec_t *d);     /* frames de 48 kHz entregados */
 
 int dec_is_supported(const char *name);         /* por extension */
+
+#ifdef __cplusplus
+}
+#endif

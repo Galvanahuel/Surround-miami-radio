@@ -50,7 +50,7 @@ jobs:
           set -o pipefail
           make -C app -j3 --output-sync=target test 2>&1 | tee prueba.log || {
             # A la vista en la corrida, sin abrir el registro.
-            echo "::error::$(grep -aE 'FALLA|ERROR|error:|WARNING: Thread|SUMMARY|#[0-4] |canal |Error [0-9]' prueba.log | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error::$(grep -aE 'FALLA|ERROR|error:|undefined|WARNING: Thread|SUMMARY|#[0-4] |canal |Error [0-9]' prueba.log | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
             exit 1
           }
 
