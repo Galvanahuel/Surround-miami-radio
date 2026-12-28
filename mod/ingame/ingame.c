@@ -43,6 +43,7 @@ typedef int (*init_t)(void);
 typedef int (*open_t)(int user, int type, int index, unsigned int len, unsigned int freq, unsigned int param);
 typedef int (*output_t)(int handle, const void *ptr);
 typedef int (*close_t)(int handle);
+typedef int (*vib_t)(int handle, const u8 *motors);   /* {motor grande, motor chico} */
 
 #define LOAD(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define STORE(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -54,6 +55,8 @@ typedef int (*close_t)(int handle);
 #define OWNER_STALE_CALLS 2500u
 
 static void *out_thread(void *arg);
+static void *vib_thread(void *arg);
+int vib_hook(int handle, const u8 *motors) __attribute__((visibility("hidden")));
 
 static void start_thread(void) {
     rs_u32 z = RS_THR_NONE;
@@ -68,12 +71,23 @@ static void start_thread(void) {
     STORE(&st.thr_flag, rc == 0 ? RS_THR_OK : RS_THR_FAILED);
 }
 
+/* El hilo del mando se crea recien cuando hace falta: funcion y handle conocidos. */
+static void start_vib(void) {
+    rs_u32 z = RS_THR_NONE;
+    if (!CAS(&st.vthr_flag, &z, RS_THR_CREATING)) return;
+    STORE(&st.vib_entry, (rs_u64)vib_hook);
+    rs_u64 tid = 0;
+    const int rc = st.fn_usleep ? ((thread_t)st.fn_thread)(&tid, 0, vib_thread, 0, "rs_vib") : -1;
+    STORE(&st.vthr_flag, rc == 0 ? RS_THR_OK : RS_THR_FAILED);
+}
+
 __attribute__((section(".text.hook")))
 rs_u64 hook(rs_u64 a, rs_u64 b, rs_u64 c, rs_u64 d, rs_u64 e, rs_u64 f) {
     const rs_u64 r = ((fn6_t)st.old)(a, b, c, d, e, f);
     const rs_u32 calls = ++st.calls;
     if (!LOAD(&st.enabled)) return r;
     if (LOAD(&st.thr_flag) == RS_THR_NONE) start_thread();
+    if (LOAD(&st.vthr_flag) == RS_THR_NONE && LOAD(&st.vib_on) && st.fn_vib && st.fn_thread) start_vib();
 
     /* permiso del payload: vence solo si el payload deja de renovarlo */
     if (!LOAD(&st.active) || (rs_s32)(LOAD(&st.lease) - calls) <= 0) return r;
@@ -180,9 +194,45 @@ static float sane(float v, float lo, float hi, float def) { return v >= lo && v 
 #define RS_STEP_GAIN  (0.02f / 512.0f)   /* 512 frames de exceso = 2% */
 #define RS_NEED       (RS_GRAIN + RS_GRAIN / 32u + 2u)   /* lo que consume un bloque al 2% + interpolacion */
 
+/* Margen automatico: el juego no entrega los ticks a ritmo perfecto, y con un buffer
+ * justo (6 ms) eso daba 3,7 microcortes por segundo en los traseros. Cada corte corto
+ * agranda el buffer un poco; tras 5 minutos sin ninguno, se achica de a menos. */
+#define RS_LAT_UP     96u
+#define RS_LAT_DOWN   32u
+#define RS_LAT_CAP    960u
+#define RS_JITTER     24u       /* bloques (128 ms): un corte mas largo es una pausa, no un atraso */
+#define RS_LAT_CALM   56250u    /* 5 minutos */
+
+/* Vibracion: cuanto pide el grave (la senal del subwoofer antes de su ganancia, asi no
+ * depende del balance ni del volumen). Los golpes pesan mas que un bajo sostenido, y el
+ * maximo reciente normaliza: un tema suave tambien marca el ritmo. */
+static void rumble_step(float pk) {
+    float e = sane(st.venv, 0.0f, 8.0f, 0.0f) * 0.93f;             /* cae en ~75 ms */
+    if (pk > e) e = pk;
+    float a = sane(st.vavg, 0.0f, 8.0f, 0.0f), m = sane(st.vmax, 0.0f, 8.0f, 0.0f) * 0.9985f;   /* 3,5 s */
+    a += (e - a) * 0.008f;                                        /* ~0,7 s */
+    if (e > m) m = e;
+    st.venv = e, st.vavg = a, st.vmax = m;
+    const float ref = m > 0.01f ? m : 0.01f, body = e / ref;
+    float beat = (e - a) / (0.6f * ref);
+    beat = beat < 0.0f ? 0.0f : beat > 1.0f ? 1.0f : beat;
+    float x = 0.35f * body * body + 0.75f * beat;
+    if (x > 1.0f) x = 1.0f;
+    const float g = sane(st.vib_gain, 0.0f, 1.0f, 0.0f);
+    rs_u32 v = 0;
+    if (x > 0.12f && g > 0.0f) v = (rs_u32)((40.0f + 215.0f * x) * g);   /* menos de ~40 no se siente */
+    STORE(&st.rumble, v > 255u ? 255u : v);
+}
+
 void rs_render(void) {
     volatile float *o = (volatile float *)outb;
-    const rs_u32 lat = st.latency < RS_NEED ? RS_NEED : st.latency > RS_RING / 2 ? RS_RING / 2 : st.latency;
+    const rs_u32 blk = ++st.rblk;
+    if (st.lat_extra && blk - st.lat_at > RS_LAT_CALM) {
+        st.lat_extra = st.lat_extra > RS_LAT_DOWN ? st.lat_extra - RS_LAT_DOWN : 0u;
+        st.lat_at = blk;
+    }
+    rs_u32 lat = st.latency + (st.lat_extra > RS_LAT_CAP ? RS_LAT_CAP : st.lat_extra);
+    lat = lat < RS_NEED ? RS_NEED : lat > RS_RING / 2 ? RS_RING / 2 : lat;
     const rs_u32 w = LOAD(&st.wpos);
     rs_u32 rp = st.rpos;
     rs_u32 fill = w - rp;
@@ -192,12 +242,18 @@ void rs_render(void) {
         rp = w - lat, fill = lat, frac = 0.0f, st.over++;
     }
     if (!st.playing) {
-        if (fill >= lat) st.playing = 1, st.primes++, st.err_avg = 0.0f;   /* integ se conserva: es la deriva */
+        if (fill >= lat) {
+            st.playing = 1, st.primes++, st.err_avg = 0.0f;       /* integ se conserva: es la deriva */
+            if (st.under && blk - st.under_at < RS_JITTER) {      /* volvio enseguida: fue un atraso */
+                st.jitters++, st.lat_at = blk;
+                if (st.lat_extra < RS_LAT_CAP) st.lat_extra += RS_LAT_UP;
+            }
+        }
     } else if (fill > lat + 4096u) {              /* muy atrasados (pausa larga, etc.): alcanzar */
         rp = w - lat, fill = lat, frac = 0.0f, st.over++;
     }
     const int have = st.playing && fill >= RS_NEED;
-    if (st.playing && !have) st.playing = 0, st.under++;
+    if (st.playing && !have) st.playing = 0, st.under++, st.under_at = blk;
 
     float step = 1.0f;
     if (have) {
@@ -239,6 +295,7 @@ void rs_render(void) {
     float L0 = sane(st.last[0], -8.0f, 8.0f, 0.0f), R0 = sane(st.last[1], -8.0f, 8.0f, 0.0f);
     float fade = sane(st.fade, 0.0f, 1.0f, 0.0f);
     rs_u32 dw = st.dly_w;
+    float pklfe = 0.0f;
 
     for (rs_u32 i = 0; i < RS_GRAIN; ++i) {
         float L, R;
@@ -270,6 +327,8 @@ void rs_render(void) {
         ch[RS_FR] = replace ? R : 0.0f;
         ch[RS_C] = mid;
         ch[RS_LFE] = lfe_lp(mid);
+        const float al = ch[RS_LFE] < 0 ? -ch[RS_LFE] : ch[RS_LFE];
+        if (al > pklfe) pklfe = al;
         if (todos) {                              /* "todos los parlantes": L y R tal cual */
             ch[RS_SL] = ch[RS_BL] = a1;
             ch[RS_SR] = ch[RS_BR] = b1;
@@ -312,6 +371,7 @@ void rs_render(void) {
     st.vol = v1;
     st.dly_w = dw;
     for (rs_u32 k = 0; k < RS_NCH; ++k) st.peak[k] = pk[k];
+    rumble_step(pklfe);
 }
 
 static void *out_thread(void *arg) {
@@ -339,5 +399,53 @@ static void *out_thread(void *arg) {
     if (st.fn_close) ((close_t)st.fn_close)(h);
     st.open_rc = 0;
     STORE(&st.running, 0u);
+    return 0;
+}
+
+/* ----------------------------------------------------------- vibracion del mando */
+
+/* Lo que pide la musica ahora mismo (0 si esta apagada o el audio no corre). */
+static rs_u32 music_rumble(void) {
+    return LOAD(&st.enabled) && LOAD(&st.vib_on) && LOAD(&st.running) ? LOAD(&st.rumble) : 0u;
+}
+
+/* Reemplaza a scePadSetVibration en el GOT del juego: su vibracion (choques, disparos)
+ * sigue saliendo, y en el motor grande gana la mas fuerte de las dos. */
+int vib_hook(int handle, const u8 *motors) {
+    const vib_t real = (vib_t)st.fn_vib;
+    st.vib_calls++;
+    if (!motors || handle != LOAD(&st.pad_handle)) return real(handle, motors);
+    const u8 l = motors[0], s = motors[1];
+    STORE(&st.game_vib, (rs_u32)l | (rs_u32)s << 8);
+    const rs_u32 m = music_rumble();
+    if (m <= l) return real(handle, motors);
+    volatile u8 mix[2];
+    mix[0] = (u8)m, mix[1] = s;
+    return real(handle, (const u8 *)mix);
+}
+
+#define VIB_US      12000u
+#define VIB_KEEP    33u      /* repetir cada ~0,4 s aunque no cambie: la vibracion caduca sola */
+
+static void *vib_thread(void *arg) {
+    (void)arg;
+    rs_u32 last = 0, age = 0;
+    for (;;) {
+        ((usleep_t)st.fn_usleep)(VIB_US);
+        const rs_s32 h = LOAD(&st.pad_handle);
+        rs_u32 m = music_rumble();
+        if (h <= 0 || LOAD(&st.vib_err) > 100u) m = 0;            /* el mando no la acepta: no insistir */
+        if (!m && !last) continue;                                /* nada que hacer: el mando es del juego */
+        const rs_u32 dif = m > last ? m - last : last - m;
+        if (m && dif < 6u && ++age < VIB_KEEP) continue;
+        const rs_u32 gv = LOAD(&st.game_vib), l = gv & 255u;
+        volatile u8 mix[2];
+        mix[0] = (u8)(m > l ? m : l), mix[1] = (u8)(gv >> 8);
+        const int rc = ((vib_t)st.fn_vib)(h, (const u8 *)mix);
+        st.vib_rc = rc;
+        if (rc < 0) st.vib_err++;
+        else st.vib_err = 0, st.vib_sent++;
+        last = m, age = 0;
+    }
     return 0;
 }

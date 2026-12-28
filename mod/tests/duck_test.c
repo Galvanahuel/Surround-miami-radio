@@ -77,6 +77,7 @@ static void poll(void) {
     duck_sweep(&d, sweep_at, 32, pool[sweep_at], ticks + 2 * DK_N, 3);
     sweep_at += 32;
     if (sweep_at + 32 > NB) { sweep_at = 0; sweeps++; duck_pick(&d, NB, srcs, 2); }
+    d.now = (double)tickn / 187.5;
     float b[DK_TRACK][DK_N];
     for (int i = 0; i < d.n; i++) memcpy(b[i], pool[d.t[i].id], sizeof b[i]);
     duck_track(&d, b[0], ticks + 2 * DK_N, 3);
@@ -98,10 +99,16 @@ static void run(float secs, float radio, float v, float width, float *avg, float
     *avg = (float)(s / c);
 }
 
-int main(void) {
-    float a, lo, hi;
-    for (int k = 0; k < 8; k++) otr[k].f = 0.004f * (float)(k + 1);
+/* Tres partes independientes, para correrlas a la vez: duck_test 1, 2 o 3 (sin nada, todas). */
+static float a, lo, hi;
+static void arrancar(void) {
     duck_reset(&d);
+    memset(pool, 0, sizeof pool);
+    sweep_at = 0, sweeps = 0, out = 1.0f, eq = 0.6f, brillo = 0.35f, nivel = 0.5f, reciclar = 0;
+}
+
+static void parte1(void) {
+    arrancar();
     run(6, 1, 0, 0.4f, &a, &lo, &hi);
     int has300 = 0, has301 = 0, bad = 0;
     for (int i = 0; i < d.n; i++) has300 |= d.t[i].id == 300, has301 |= d.t[i].id == 301, bad |= d.t[i].id < 300 || d.t[i].id > 302;
@@ -112,9 +119,12 @@ int main(void) {
     run(4, 0.4f, 1.0f, 0.4f, &a, &lo, &hi);
     CHECK(a > 0.30f && a < 0.65f, "dialogo, el juego baja a 0.40 con voces fuertes: baja (promedio %.2f, max %.2f)", a, hi);
     run(3, 1, 0, 0.4f, &a, &lo, &hi);
+    CHECK(hi < 0.7f, "3 s de pausa en la charla: sigue baja (max %.2f)", hi);
+    run(6, 1, 0, 0.4f, &a, &lo, &hi);
     CHECK(a > 0.98f, "termina el dialogo: vuelve (promedio %.2f)", a);
     run(60, 0.4f, 0.8f, 0.4f, &a, &lo, &hi);
-    CHECK(a < 0.70f, "un minuto de dialogo: sigue bajo (promedio %.2f)", a);
+    CHECK(hi < 0.70f, "un minuto de dialogo: sigue bajo (promedio %.2f, max %.2f)", a, hi);
+    run(5, 1, 0, 0.4f, &a, &lo, &hi);
     run(3, 1, 1.0f, 0.4f, &a, &lo, &hi);
     CHECK(a > 0.95f, "voz sin que el juego baje la radio: no baja (promedio %.2f, min %.2f)", a, lo);
     run(6, 1, 0, 0.0f, &a, &lo, &hi);
@@ -125,7 +135,7 @@ int main(void) {
     CHECK(lo >= DK_FLOOR, "el juego la silencia del todo: nunca menos que el piso (min %.2f)", lo);
 
     /* ---- lo que fallo en consola con la v3 ---- */
-    run(12, 1, 0, 0.4f, &a, &lo, &hi);
+    run(16, 1, 0, 0.4f, &a, &lo, &hi);
     CHECK(a > 0.98f, "vuelve la radio: volumen normal (promedio %.2f)", a);
     static const float B[] = {1e3f, 1e10f, 1e20f, 1e30f, 3e38f, INFINITY, NAN};
     float peor = 9;
@@ -145,6 +155,11 @@ int main(void) {
         if (a < peor) peor = a;
     }
     CHECK(peor > 0.97f, "doce cambios de tema con silencio en el medio: no queda bajo (peor promedio %.2f)", peor);
+}
+
+static void parte2(void) {
+    arrancar();
+    run(26, 1, 0, 0.4f, &a, &lo, &hi);
     /* 5 minutos de musica que cambia de brillo, con el juego filtrando los agudos */
     eq = 0.4f, nivel = 0.5f;
     long nb = 0, nt = 0;
@@ -158,12 +173,57 @@ int main(void) {
     for (int i = 0; i < 560; i++) { tick(0.4f, 1.0f, 0.4f); if (i & 1) poll(); if (en < 0 && out < 0.7f) en = i; }
     for (int i = 0; i < 560; i++) { tick(1, 0, 0.4f); if (i & 1) poll(); if (sal < 0 && out > 0.95f) sal = i; }
     CHECK(en >= 0 && en < 94, "baja en %.2f s", (double)en / 187.5);
-    CHECK(sal >= 0 && sal < 94, "vuelve en %.2f s", (double)sal / 187.5);
+    for (int i = 0; sal < 0 && i < 560; i++) { tick(1, 0, 0.4f); if (i & 1) poll(); if (out > 0.95f) sal = 560 + i; }
+    CHECK(sal > 187 * 3 && sal < 187 * 5, "vuelve en %.2f s (espera de %.0f s)", (double)sal / 187.5, d.hold);
+}
+
+static void parte3(void) {
+    arrancar();
+    run(26, 1, 0, 0.4f, &a, &lo, &hi);
+    /* ---- lo que fallo en consola con la v4: frases con pausas de 0,3 a 3 s ---- */
+    int subidas = 0, antes = 0;
+    for (int f = 0; f < 60; f++) {
+        const int hab = 100 + (int)(fabsf(rnd()) * 500), pau = 56 + (int)(fabsf(rnd()) * 500);
+        const float niv = 0.25f + 0.3f * fabsf(rnd());
+        for (int i = 0; i < hab + pau; i++) {
+            const int habla = i < hab;
+            tick(habla ? niv : 1.0f, habla ? 1.0f : 0.0f, 0.4f);
+            if (i & 1) poll();
+            if (f == 0) { antes = 0; continue; }
+            if (out > 0.9f && !antes) subidas++;
+            antes = out > 0.9f;
+        }
+    }
+    CHECK(subidas == 0, "4 minutos de charla con pausas: %d subidas en el medio", subidas);
+    run(12, 1, 0, 0.4f, &a, &lo, &hi);
+    CHECK(a > 0.98f, "termina la charla: volumen normal (promedio %.2f)", a);
+    run(6, 0.4f, 1.0f, 0.4f, &a, &lo, &hi);
+    CHECK(a < 0.65f, "la siguiente charla vuelve a bajar igual (promedio %.2f)", a);
+    duck_relearn(&d);                        /* cambia de emisora en medio de la charla */
+    run(1, 0.4f, 1.0f, 0.4f, &a, &lo, &hi);
+    CHECK(hi < 0.7f, "cambiar de emisora en medio de la charla: sigue baja (max %.2f)", hi);
+    run(20, 1, 0, 0.4f, &a, &lo, &hi);
+    CHECK(a > 0.98f, "y despues vuelve (promedio %.2f)", a);
+    /* el juego deja la radio mas baja para siempre (otra camara): no queda baja para siempre */
+    run(200, 0.5f, 0, 0.4f, &a, &lo, &hi);
+    run(5, 0.5f, 0, 0.4f, &a, &lo, &hi);
+    CHECK(a > 0.95f, "nivel nuevo permanente: se adapta (promedio %.2f)", a);
+    run(60, 1, 0, 0.4f, &a, &lo, &hi);
+    d.hold = 0.0f;
+    run(3, 0.4f, 1.0f, 0.4f, &a, &lo, &hi);
+    run(2, 1, 0, 0.4f, &a, &lo, &hi);
+    CHECK(a > 0.98f, "con espera 0 vuelve enseguida (promedio %.2f)", a);
+}
+
+int main(int argc, char **argv) {
+    const int p = argc > 1 ? atoi(argv[1]) : 0;
+    for (int k = 0; k < 8; k++) otr[k].f = 0.004f * (float)(k + 1);
+    if (!p || p == 1) parte1();
+    if (!p || p == 2) parte2();
+    if (!p || p == 3) parte3();
     CHECK(malos == 0, "la salida siempre estuvo entre %.2f y 1 (%d fuera de rango)", DK_FLOOR, malos);
     /* sin ninguna mezcla con radio en el pool: no hacer nada */
-    duck_reset(&d);
-    sweep_at = 0;
-    out = 1.0f, eq = 0.6f, brillo = 0.35f;
+    arrancar();
     float mn = 9;
     for (int i = 0; i < 1500; i++) {
         tick(0.0f, 0.7f, 0.4f);

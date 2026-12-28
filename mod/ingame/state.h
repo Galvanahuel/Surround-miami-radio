@@ -10,6 +10,7 @@
  *   +0x04000  anillo de captura: float estereo intercalado, RS_RING frames
  *   +0x14000  bloque de salida: 256 frames x 8 canales float
  *   +0x16000  linea de retardo de los traseros: mid y side, RS_DLY frames
+ *   +0x20000  textos de la rueda de radio (wheel.h, los escribe el payload)
  *   +0x3F000  marca "RSURBLK1" + la direccion del bloque
  */
 #ifndef RS_STATE_H
@@ -22,6 +23,7 @@
 #define RS_OFF_RING    0x04000u
 #define RS_OFF_OUT     0x14000u
 #define RS_OFF_DLY     0x16000u
+#define RS_OFF_TXT     0x20000u
 #define RS_OFF_TAG     0x3F000u
 
 #define RS_GRAIN       256u          /* frames por tick del mixer y por bloque de salida */
@@ -123,9 +125,29 @@ struct rs_state {
     float  osc_c, osc_s;   /* oscilador del tono de prueba */
     rs_u32 chime_left;
     rs_u32 bad_in, bad_out;   /* muestras invalidas (NaN, infinito o basura) frenadas al capturar y al sacar */
+    rs_u32 rblk;           /* bloques armados */
+    rs_u32 lat_extra;      /* margen que se suma solo a `latency` cuando hay microcortes (frames) */
+    rs_u32 under_at;       /* bloque del ultimo faltante, y del ultimo cambio de lat_extra */
+    rs_u32 lat_at;
+    rs_u32 jitters;        /* faltantes cortos (el juego entrego tarde), no pausas */
+
+    /* ---- vibracion del mando (v5) ---- */
+    rs_u64 fn_vib;         /* scePadSetVibration (payload) */
+    rs_u64 vib_entry;      /* VA de vib_hook, para el GOT del juego (la escribe el codigo) */
+    rs_u32 vib_on;         /* payload: 1 = vibrar con la musica */
+    float  vib_gain;       /* payload: 0..1 */
+    rs_s32 pad_handle;     /* payload: handle del mando 0 del juego (<=0 = todavia no) */
+    rs_u32 vthr_flag;      /* RS_THR_* del hilo del mando */
+    rs_u32 rumble;         /* 0..255, lo que pide la musica ahora */
+    rs_u32 game_vib;       /* lo ultimo que pidio el juego: grande | chico << 8 */
+    rs_u32 vib_calls;      /* veces que el juego llamo a scePadSetVibration */
+    rs_u32 vib_sent;       /* veces que la mandamos nosotros */
+    rs_u32 vib_err;        /* errores seguidos */
+    rs_s32 vib_rc;
+    float  venv, vavg, vmax;   /* envolvente del grave: rapida, promedio y maximo reciente */
 };
 
-#define RS_VERSION 4u
+#define RS_VERSION 5u
 #define RS_TAG "RSURBLK1"
 
 #endif

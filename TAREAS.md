@@ -94,6 +94,11 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] App 0.8: probar la pagina del celular (http://IP-PS5:8090)
 - [ ] App 0.8: si algo no suena, dejar la app abierta y mandar log.txt de /data/surround-test
 - [ ] Mod: volumen predeterminado 45 y botones de presets en la web (proxima version)
+- [ ] Mod v5: cerrar el juego, cargar el elf nuevo, abrir el juego y confirmar que se instala
+- [ ] Mod v5: en la rueda de radio probar triangulo, cuadrado y cuadrado mantenido
+- [ ] Mod v5: confirmar que el mando vibra con los graves y que los choques se siguen sintiendo
+- [ ] Mod v5: confirmar que la musica no sube mientras el acompanante sigue hablando
+- [ ] Mod v5: poner la consola en reposo, volver y confirmar que el menu web abre
 
 ## Completadas
 

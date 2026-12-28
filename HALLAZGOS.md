@@ -481,3 +481,35 @@ por mdbg. Más piezas (inyector de OnionHEN, transporte por UDP) y 8 canales des
 probado. Queda como plan B.
 
 Licencia: el código de juego de radio305 es GPL-3.0-or-later; si se reutiliza, el mod sigue siendo GPL-3.0.
+
+## Mod v5: opciones en el juego, vibración y estabilidad (28/12/2026)
+
+### Lo que mostraron los diagnósticos de la v4
+
+- **A veces no arrancaba:** el registro termina en `no se pudo poner el bloque en RWX` y `no se instalo (-1)`.
+  El kernel negó el permiso una vez y el mod no reintentaba hasta reabrir el juego.
+- **La web no abría:** después de pausas largas (19 h y 2 días: modo reposo) no hay ni un pedido más al
+  menú, aunque el mod seguía andando. El puerto quedaba muerto y los errores de `accept` se ignoraban.
+  Hipótesis fuerte, sin confirmar en la consola.
+- **El volumen subía con el acompañante hablando:** de 267 bajadas, 194 empezaron a menos de 3 s de una
+  subida. El juego sube la radio en cada pausa y el mod la seguía; además llegó a aprender el nivel bajo
+  como normal (`volvio a su volumen (189 %)`).
+- **Microcortes:** con `latencia_ms=6` hubo 3,7 por segundo; con 13, uno cada 20 s.
+
+### Cómo poner opciones dentro del juego
+
+| Vía | Precedente | Resultado |
+|---|---|---|
+| Pestaña propia en Ajustes | VI-Patch | Descartada: más de 100 parches de código antes de arrancar, sin licencia, choca con otros mods. |
+| App en el teléfono del juego | FruitBasket | Descartada: depende de otro mod. |
+| Rueda de radio | radio305-ps5 y miami-ytradio (GPL-3.0), probados en 13.60 | **Elegida:** solo cambia punteros de texto y lee botones, sin código nuevo en el juego. |
+
+Regla de seguridad tomada de miami-ytradio: `kernel_proc_copyin` puede escribir más de lo pedido y romper
+memoria vecina. En la memoria viva del juego (rueda e imports) se escribe solo con mdbg y se relee.
+
+### Vibración
+
+El juego importa `scePadSetVibration` (`libScePad.sprx`, NID `yFVnOdGxvZY`), GOT calculado en
+`0xA3EA7A8`. Se cambia esa entrada por una función nuestra que combina las dos vibraciones; si la
+dirección no coincide, se busca en la zona de imports, y si no aparece no se toca nada. No tiene
+precedente en los mods revisados: es lo primero que hay que confirmar en la consola.

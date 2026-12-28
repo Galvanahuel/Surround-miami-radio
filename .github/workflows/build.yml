@@ -119,7 +119,12 @@ jobs:
 
       # El hook y el upmix reales (ingame.c) contra un wave player simulado.
       - name: Prueba del codigo del juego en el host
-        run: make -C repo/mod test
+        run: |
+          set -o pipefail
+          make -C repo/mod -j4 --output-sync=target test 2>&1 | tee prueba.log || {
+            echo "::error::$(grep -aE 'FALLA|ERROR|error:|undefined|SUMMARY|#[0-4] |Error [0-9]' prueba.log | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          }
 
       - name: Compilar radio-surround
         run: make -C repo/mod

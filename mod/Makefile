@@ -48,12 +48,23 @@ endif
 
 CFLAGS := -Wall -g -O2
 
-$(ELF): main.c duck.h web.h ingame_bin.h ingame/state.h ingame/boot_bin.h
+$(ELF): main.c duck.h web.h wheel.h srv.h ingame_bin.h ingame/state.h ingame/boot_bin.h
 	$(CC) $(CFLAGS) -o $@ main.c
 
-test: build/host_test build/duck_test
+# Cada prueba es independiente: con make -j corren a la vez.
+TESTS := host duck1 duck2 duck3 srv wheel main
+test: $(TESTS:%=run-%)
+
+run-host: build/host_test
 	./build/host_test
-	./build/duck_test
+run-duck1 run-duck2 run-duck3: run-duck%: build/duck_test
+	./build/duck_test $*
+run-srv: build/srv_test
+	./build/srv_test
+run-wheel: build/wheel_test
+	./build/wheel_test
+run-main: build/main_test
+	./build/main_test
 
 build/host_test: tests/host_test.c ingame/ingame.c ingame/state.h
 	mkdir -p build
@@ -63,10 +74,25 @@ build/duck_test: tests/duck_test.c duck.h
 	mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o $@ tests/duck_test.c -lm
 
+build/srv_test: tests/srv_test.c srv.h
+	mkdir -p build
+	$(HOSTCC) -O1 -Wall -Wextra -o $@ tests/srv_test.c
+
+build/wheel_test: tests/wheel_test.c wheel.h
+	mkdir -p build
+	$(HOSTCC) -O1 -Wall -Wextra -fsanitize=address,undefined -o $@ tests/wheel_test.c
+
+# El payload completo en una consola simulada. La imagen del juego no importa: va una de relleno.
+build/main_test: tests/main_test.c main.c duck.h web.h wheel.h srv.h ingame/state.h ingame/boot_bin.h
+	mkdir -p build/relleno
+	echo 'static const unsigned char kIngame[64] = {0x90, 0xC3};' > build/relleno/ingame_bin.h
+	$(HOSTCC) -O1 -g -Wall -Wextra -Wno-format -Wno-unused-result -Wno-format-truncation -fsanitize=address \
+	    -iquote build/relleno -Itests/shim -Ibuild/relleno -o $@ tests/main_test.c -lm
+
 clean:
 	rm -rf build $(ELF) ingame_bin.h
 
 send: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)
 
-.PHONY: all clean send test
+.PHONY: all clean send test $(TESTS:%=run-%)

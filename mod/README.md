@@ -39,8 +39,44 @@ y el puerto quedaba **mudo hasta bajar del auto**, junto con el resto del sonido
 lectura se valida, y el código del juego cambia por silencio cualquier muestra inválida antes de
 mandarla al puerto (`tests/duck_test.c` y `tests/host_test.c` repiten esos casos).
 
+**Mientras alguien habla (v5).** El juego sube la radio en cada pausa de la conversación, y la v4 la
+seguía. Ahora la música vuelve a subir recién después de `espera_dialogo` segundos sin que nadie
+hable (4 por defecto), y durante el diálogo no se aprende un nivel normal nuevo.
+
 **Al cerrar el juego (v3).** El payload queda cargado, espera al próximo arranque y se vuelve a
 instalar solo, también si el juego se cierra con un error.
+
+## Opciones dentro del juego (v5)
+
+En un vehículo, con la **rueda de radio abierta**:
+
+| Botón | Qué hace |
+|---|---|
+| △ | Siguiente volumen: Bajo (20), Normal (45), Alto (80), Max (100) y vuelve a empezar. |
+| □ | Mezcla: todos los parlantes / envolvente (inmersivo). |
+| □ mantenido (0,8 s) | Vibración con la música: sí / no. |
+
+Cómo está cada cosa se lee debajo del nombre de la emisora. Si la rueda no llega a mostrar un
+cambio, aparece un aviso de la consola. Los nombres vuelven a ser los originales al bajar del
+vehículo. Se desactiva con `rueda=0` o desde el menú web; conviene hacerlo si usás otro mod que
+también escriba en la rueda (radio305, miami-ytradio).
+
+## Vibración del mando (v5)
+
+El mando sigue los golpes del canal del subwoofer. La vibración propia del juego (choques, disparos)
+no se pierde: en cada momento gana la más fuerte. No depende del volumen ni del balance del
+subwoofer, así que funciona aunque `lfe` esté en 0. Se regula con `vibracion` y `vibracion_nivel`.
+
+## Lo que se levanta solo (v5)
+
+- **El menú web** se vuelve a abrir si la consola estuvo en reposo, si el puerto da error o si el mod
+  no logra visitarse a sí mismo. Si otro programa tiene el 8080 (el Homebrew Launcher de websrv
+  también lo usa), prueba 8081, 8082 y 8083. El aviso de la consola dice cuál quedó.
+- **La instalación** se reintenta mientras el juego esté abierto. La v4 se rendía al primer permiso
+  negado por el sistema, y había que reabrir el juego.
+- **El audio:** si el hilo termina o el puerto queda dando error, se abre otro.
+- **El buffer** se agranda solo cuando hay microcortes y se achica después de 5 minutos sin ninguno.
+- **Una versión nueva** cargada encima reemplaza a la que estaba corriendo.
 
 ## Probarlo
 
@@ -58,14 +94,17 @@ parte de radio si ya lo encuentra cambiado.
 ## Menú desde el celular
 
 Con el payload cargado, abrí en el navegador del celular (en la misma red que la PS5)
-**`http://IP-DE-LA-PS5:8080`**. El aviso de la consola trae la dirección exacta. Desde ahí, en
+**`http://IP-DE-LA-PS5:8080`**. El aviso de la consola trae la dirección exacta (el puerto
+puede ser otro, hasta el 8083). Desde ahí, en
 tiempo real:
 
 - **Modo:** sumar o reemplazar. **Mezcla:** todos los parlantes o envolvente.
 - **Atraso:** `Buffer` (latencia_ms) y `Retardo extra` (retardo_ms). Si escuchás eco, bajá los
   dos. Si hay cortes, subí el buffer.
 - **Volumen del mod:** un número de 0 a 100, con botones − y +. 100 es el nivel original de la radio
-  y cada paso se nota parecido. El valor inicial es 60.
+  y cada paso se nota parecido. El valor inicial es 45.
+  Cuatro botones: Bajo 20, Normal 45, Alto 80 y Max 100.
+- **Vibración del mando** y **opciones dentro del juego:** activar, desactivar e intensidad.
 - **Volumen dinámico:** activado, la música baja cuando habla un acompañante o el locutor. "Cuánto
   baja" al 100 % es lo mismo que el juego.
 - Balance por grupo de parlantes, mapa de canales, pitido de prueba y botón de apagado.
@@ -92,7 +131,8 @@ carpetas):
 ### Actualizar a una versión nueva
 
 La parte que vive dentro del juego no se puede reemplazar con el juego abierto. Para pasar de una
-versión a otra, **reiniciá la consola**, cargá el `.elf` nuevo y abrí el juego. Si cargás una
+versión a otra, **cerrá el juego**, cargá el `.elf` nuevo y abrilo de nuevo. Desde la v5 no hace falta
+reiniciar la consola: la instancia vieja se cierra sola. Si cargás una
 versión distinta sobre un juego que ya tiene la vieja, el aviso dice "reinicia el juego".
 
 ## Archivos en la consola (`/data/radio-surround`)
@@ -110,9 +150,13 @@ versión distinta sobre un juego que ya tiene la vieja, el aviso dice "reinicia 
 |---|---|---|
 | `modo` | `sumar` | `sumar`: el juego saca los frontales y el mod agrega el resto. `reemplazar`: se silencia la radio del juego y el mod saca los 6 canales (se pierden el ducking y el volumen del juego). |
 | `mezcla` | `todos` | `todos`: el izquierdo va a los dos parlantes izquierdos de atrás y el derecho a los dos derechos (lo que mejor sonó en la app). `envolvente`: matriz mid ± side, como "Upmix matriz" de la app. |
-| `volumen` | 60 | Volumen del mod, de 0 a 100 (100 = nivel original de la radio). |
+| `volumen` | 45 | Volumen del mod, de 0 a 100 (100 = nivel original de la radio). |
 | `dinamico` | 1 | 1 = bajar la música cuando habla un acompañante o el locutor. |
 | `dialogos` | 100 | Cuánto baja la música en los diálogos, en % de lo que baja el juego (0–200). |
+| `espera_dialogo` | 4.0 | Segundos sin que nadie hable antes de volver a subir (0–10). |
+| `vibracion` | 1 | 1 = el mando vibra al ritmo del subwoofer. |
+| `vibracion_nivel` | 60 | Intensidad de la vibración (0–100). |
+| `rueda` | 1 | 1 = opciones en la rueda de radio del juego. |
 | `frontales`, `centro`, `lfe`, `laterales`, `traseros` | 1.0, 0.8, 0.0, 0.9, 0.9 | Ganancia por canal. `frontales` solo se usa en `reemplazar`. |
 | `retardo_ms` | 0 | Retardo extra de laterales y traseros (0–60). Con 0 no hay eco. Subilo solo si la música parece venir de atrás. |
 | `latencia_ms` | 13 | Audio que se junta antes de sonar (6–80). Cuanto más bajo, menos atraso. Si hay cortes, subilo. |
@@ -130,6 +174,9 @@ Mandá `estado.txt` y `surround.log`. Lo que más importa del estado:
 - `[hook] ticks capturados` tiene que subir mientras manejás con la radio puesta. Si `de la emisora`
   sube pero `ticks` no, el wave player de la radio es de otro emisor.
 - `[volumen]`: si dice que el medidor no encontró nada, mandá también `mezcla.bin`.
+- `[mando]`: `handle` distinto de 0 y `mandadas` subiendo con música. Si `errores seguidos` sube, el
+  mando rechaza la vibración (`rc` dice por qué).
+- `[rueda]`: cuántas emisoras encontró y si el refresco en vivo sigue activo.
 - `picos por indice`: qué canales físicos reciben señal.
 
 ## Compilar
@@ -138,7 +185,7 @@ Lo compila GitHub Actions (artefacto `radio-surround`). A mano:
 
 ```
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-make -C mod test   # el hook y el upmix reales contra un wave player simulado, en la PC
+make -C mod -j test   # el código real contra un juego, una consola y una red simulados, en la PC
 make -C mod
 ```
 
@@ -146,5 +193,7 @@ make -C mod
 
 GPL-3.0-or-later (`LICENSE`). Del código de ZackBeal/radio305-ps5 (GPL-3.0): el bootstrap
 `ingame/boot.s` / `boot_bin.h` (sin cambios), la receta de la imagen plana y las direcciones de
-01.002.001 de su export de firmas. La idea de que el audio salga de un proceso con cupo de audio
+01.002.001 de su export de firmas. También de radio305-ps5, pasadas a C en
+`wheel.h`: la búsqueda de los nombres de las emisoras y el refresco de la rueda. De
+tepaseointenso/miami-ytradio (GPL-3.0): los botones de la rueda y sus símbolos. La idea de que el audio salga de un proceso con cupo de audio
 viene de ZiZc3/VI-Patch.

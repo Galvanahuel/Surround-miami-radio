@@ -30,6 +30,15 @@
  *    durar ~0,2 s y verse en la mitad de los buffers.
  *  - Si algo falla igual, la musica nunca baja de DK_FLOOR y se recupera sola.
  *
+ * Y con la v4 (28/12/2026): el juego sube la radio en cada pausa de la conversacion, y
+ * los parlantes del mod la seguian: 267 subidas en una partida, 194 de ellas a menos de
+ * 3 s de la siguiente frase. Ahora:
+ *  - Despues de la ultima vez que se midio baja, se espera `hold` segundos antes de
+ *    subir. Una baja muy breve y aislada espera menos: puede ser un error de medicion.
+ *  - Mientras tanto el nivel queda sostenido, sin seguir cada silaba.
+ *  - Mientras esta baja no se aprende cual es el nivel normal (hasta DK_FREEZE): en las
+ *    conversaciones largas el nivel bajo terminaba siendo "lo normal".
+ *
  * Las senales se filtran a una banda de medios (~1 a 5 kHz) antes de comparar: los
  * graves de dos sonidos distintos se parecen por casualidad en 5 ms, y si el juego
  * ecualiza la radio, con toda la banda el nivel cambiaria segun el tema.
@@ -52,6 +61,9 @@
 #define DK_MINSUM 1e-3f      /* potencia minima de la radio (filtrada) para medir: ~ -54 dBFS */
 #define DK_MAXLVL 4.0f       /* el juego nunca sube la radio a mas de esto */
 #define DK_MINCOH 0.35f      /* parecido minimo para elegir un buffer (por casualidad da hasta ~0,2) */
+#define DK_HOLD   4.0f       /* segundos de espera antes de volver a subir */
+#define DK_SURE   0.6f       /* segundos en baja para confiar del todo en que es un dialogo */
+#define DK_FREEZE 60.0f      /* segundos seguidos en baja antes de volver a aprender el nivel normal */
 #define DK_FLOOR  0.25f      /* lo mas bajo que puede quedar la musica con dialogos=100 */
 
 /* sumas de la regresion: LL, LR, RR, Ly, Ry, yy */
@@ -83,20 +95,26 @@ typedef struct {
     float    med[DK_MED];        /* ultimas proporciones combinadas */
     int      mn, mp;
     float    ratio;              /* nivel actual / normal, ya filtrado */
-    int      low;                /* 1 = el juego tiene la radio baja */
+    int      low;                /* 1 = la musica esta baja por un dialogo (incluye la espera) */
+    double   now;                /* reloj en segundos: lo pone quien llama, antes de duck_track */
+    float    hold;               /* espera antes de subir */
+    double   t_low, t_seen, t_prev;  /* cuando empezo, ultima vez que se midio baja, medicion anterior */
+    float    sum;                /* segundos medidos en baja desde t_low */
+    float    held;               /* nivel sostenido mientras low */
 } duck_t;
 
 static inline float dk_min(float a, float b) { return a < b ? a : b; }
-static inline void duck_reset(duck_t *d) { memset(d, 0, sizeof *d); d->ratio = 1.0f; d->weight = 1.0f; }
+static inline void duck_reset(duck_t *d) { memset(d, 0, sizeof *d); d->ratio = d->held = 1.0f; d->weight = 1.0f; d->hold = DK_HOLD; }
 
 static inline void dk_trk_init(dk_trk *t, int id) { memset(t, 0, sizeof *t); t->id = id; t->ratio = 1.0f; }
 
 /* Cambio de vehiculo, emisora o radio recien prendida: se vuelve a aprender el nivel
- * normal, pero se conservan los buffers encontrados. */
+ * normal, pero se conservan los buffers encontrados. Si habia un dialogo, sigue baja
+ * hasta que se cumpla la espera: cambiar de emisora no hace callar a nadie. */
 static inline void duck_relearn(duck_t *d) {
     for (int i = 0; i < d->n; i++) dk_trk_init(&d->t[i], d->t[i].id);
     d->weight = 1.0f;
-    d->mn = d->mp = d->low = d->voters = 0;
+    d->mn = d->mp = d->voters = 0;
     d->ratio = 1.0f;
 }
 
@@ -255,6 +273,25 @@ static inline float dk_recent(const duck_t *d, int k) {
     return dk_median(v, k);
 }
 
+/* Segundos que faltan sin baja para volver a subir. */
+static inline float dk_wait(const duck_t *d) {
+    const float sure = d->sum / DK_SURE;
+    return d->hold * (sure > 1.0f ? 1.0f : sure < 0.3f ? 0.3f : sure);
+}
+
+/* Entra, sostiene o sale del estado "baja". is_low / is_high: lo que dice la medicion
+ * de ahora (ninguna de las dos = dudoso: ni cuenta como dialogo ni lo da por terminado). */
+static inline void dk_state(duck_t *d, int is_low, float level) {
+    float dt = (float)(d->now - d->t_prev);
+    d->t_prev = d->now;
+    if (!(dt > 0.0f && dt < 0.25f)) dt = 0.0f;           /* hueco: pausa, otro auto */
+    if (is_low) {
+        if (!d->low) d->low = 1, d->t_low = d->now, d->sum = 0.0f, d->held = level;
+        d->t_seen = d->now, d->sum += dt;
+        d->held += (level - d->held) * dk_min(dt / (level < d->held ? 0.3f : 0.6f), 1.0f);
+    } else if (d->low && d->now - d->t_seen > dk_wait(d)) d->low = 0;
+}
+
 /* Mide. bufs: una copia de cada buffer elegido, en el orden de d->t. Devuelve 1 si midio. */
 static inline int duck_track(duck_t *d, const float *bufs, const float *ticks, int nt) {
     static dk_ref f;
@@ -262,7 +299,8 @@ static inline int duck_track(duck_t *d, const float *bufs, const float *ticks, i
     dk_prepare(&f, ticks, nt);
     if (!f.n) return 0;                  /* radio en silencio: queda todo como estaba */
 
-    d->weight *= 1.00017f;               /* lo viejo pesa menos: un minuto de memoria */
+    const int frozen = d->low && d->now - d->t_low < DK_FREEZE;
+    if (!frozen) d->weight *= 1.00017f;  /* lo viejo pesa menos: un minuto de memoria */
     if (d->weight > 1e4f) {
         for (int i = 0; i < d->n; i++) {
             for (int b = 0; b < DK_BINS; b++) d->t[i].bins[b] /= d->weight;
@@ -293,8 +331,8 @@ static inline int duck_track(duck_t *d, const float *bufs, const float *ticks, i
         /* Nivel normal: el percentil 80 de lo medido en el ultimo minuto. */
         int b = (int)(20.0f * log10f(t->level + 1e-6f) + 60.0f);
         b = b < 0 ? 0 : b >= DK_BINS ? DK_BINS - 1 : b;
-        t->bins[b] += d->weight, t->total += d->weight;
-        t->measures++;
+        if (!frozen) t->bins[b] += d->weight, t->total += d->weight, t->measures++;
+        if (!(t->total > 0.0f)) continue;                /* nuevo en medio de un dialogo: no sabe */
         float acc = 0;
         for (b = 0; b < DK_BINS - 1 && acc + t->bins[b] < 0.8f * t->total; b++) acc += t->bins[b];
         t->ref = powf(10.0f, ((float)b + 0.5f - 60.0f) / 20.0f);
@@ -317,8 +355,9 @@ static inline int duck_track(duck_t *d, const float *bufs, const float *ticks, i
     d->voters = 0;
     for (int i = 0; i < d->n; i++) d->voters += d->t[i].measures >= DK_LEARN;
     if (!d->voters) {                    /* nadie sabe: volumen normal */
-        d->mn = d->mp = d->low = 0;
+        d->mn = d->mp = 0;
         d->ratio = 1.0f;
+        dk_state(d, 0, 1.0f);
         return 1;
     }
     if (!nr) return 1;                   /* leidos justo cuando el juego los vacia */
@@ -327,9 +366,9 @@ static inline int duck_track(duck_t *d, const float *bufs, const float *ticks, i
     if (d->mn < DK_MED) d->mn++;
 
     const float slow = dk_recent(d, DK_MED), fast = dk_recent(d, DK_MED / 3);
-    if (!d->low && d->mn == DK_MED && slow < 0.68f) d->low = 1;
-    else if (d->low && fast > 0.80f && slow > 0.75f) d->low = 0;
     d->ratio = fast;
+    /* Para entrar, 0,2 s claros. Ya adentro alcanza con que no haya vuelto del todo. */
+    dk_state(d, d->low ? !(fast > 0.80f && slow > 0.75f) : d->mn == DK_MED && slow < 0.68f, dk_min(fast, 0.75f));
     return 1;
 }
 
@@ -338,7 +377,7 @@ static inline int duck_track(duck_t *d, const float *bufs, const float *ticks, i
  * curva exacta, para que no haya un escalon al entrar o salir. */
 static inline float duck_out(const duck_t *d, float amount) {
     if (!d->low || !(amount > 0.0f)) return 1.0f;
-    float g = d->ratio;
+    float g = d->held;
     if (!(g < 0.8f)) return 1.0f;
     if (g > 0.5f) g = 0.5f + (g - 0.5f) * (0.5f / 0.3f);
     if (g < DK_FLOOR) g = DK_FLOOR;

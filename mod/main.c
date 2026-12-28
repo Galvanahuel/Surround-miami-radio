@@ -18,6 +18,10 @@
 // esta sintonizada, y renueva el permiso del hook. Si este proceso muere, el hook
 // deja de capturar solo a los pocos segundos y el juego suena como siempre.
 //
+// Desde la v5 tambien: opciones en la rueda de radio del juego (wheel.h), vibracion del
+// mando con el canal del subwoofer, y todo lo que se puede caer se levanta solo (el menu
+// web, la instalacion, el hilo de audio).
+//
 // Archivos en /data/radio-surround: config.txt (se relee en vivo), surround.log
 // y estado.txt (contadores, cada segundo). El menu web los muestra (y los de la app).
 
@@ -30,6 +34,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,7 +57,9 @@
 
 #define BUILD      __DATE__ " " __TIME__
 #define TITLE      "PPSA38500"
+#ifndef DIR_                                  // la prueba (tests/main_test.c) usa otra
 #define DIR_       "/data/radio-surround"
+#endif
 #define DIR_APP_   "/data/surround-test"      // la app Surround Test: el menu tambien muestra sus archivos
 #define LOG_       DIR_ "/surround.log"
 #define LOG_OLD    DIR_ "/surround.prev.log"
@@ -110,6 +117,14 @@ static const uint64_t k_gap_off[] = {0x1D00, 0x1B00, 0x300, 0xA00, 0x600, 0x800}
 #define NBLOCKS 4
 #define BLOCK_FIRST 4
 
+// La funcion de vibracion del mando en la tabla de imports del juego. La direccion sale de
+// la de scePadReadState (0xA3EA780, radio305) y del orden de los imports; solo se usa si
+// ahi esta de verdad la funcion, y si no, se busca en la zona de imports.
+#define NID_PAD_VIBRATION "yFVnOdGxvZY"
+#define RVA_GOT_VIB     0xA3EA7A8ull
+#define RVA_GOT_FIRST   0xA3E8000ull
+#define RVA_GOT_LAST    0xA3ED980ull
+
 #define LEASE_CALLS 60000u   // ~2-5 s de llamadas al slot sin renovar = dejar de capturar
 
 int sceKernelGetAppInfo(pid_t pid, void *info);
@@ -131,6 +146,7 @@ static double now_s(void) {
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
+__attribute__((format(printf, 1, 2)))
 static void L(const char *fmt, ...) {
     char buf[600];
     int n = snprintf(buf, sizeof buf, "[%9.3f] ", now_s() - g_t0);
@@ -143,6 +159,7 @@ static void L(const char *fmt, ...) {
     if (g_log >= 0) write(g_log, buf, n);
 }
 
+__attribute__((format(printf, 1, 2)))
 static void notify(const char *fmt, ...) {
     notify_request_t req;
     memset(&req, 0, sizeof req);
@@ -155,6 +172,8 @@ static void notify(const char *fmt, ...) {
 }
 
 static void sleep_s(double s) { usleep((useconds_t)(s * 1e6)); }
+
+#include "srv.h"
 
 // ------------------------------------------------------------ memoria del juego
 
@@ -216,6 +235,26 @@ static int wr(uint64_t va, const void *src, size_t n) {
 }
 static int rd64(uint64_t va, uint64_t *o) { return rd(va, o, 8); }
 
+// Para la rueda (wheel.h) y la tabla de imports: memoria viva del juego. Solo mdbg, que
+// escribe exactamente lo pedido (kernel_proc_copyin puede pasarse del largo y romper lo que
+// sigue: aviso de miami-ytradio), y se relee para saber si quedo.
+static int gm_rd(uint64_t va, void *dst, size_t n) { return rd_ex(va, dst, n, 0); }
+static int gm_wr(uint64_t va, const void *src, size_t n) {
+    const uint8_t *s = src;
+    uint8_t back[512];
+    for (size_t off = 0; off < n;) {
+        const uint64_t a = va + off;
+        size_t k = n - off, room = 4096 - (a & 4095);
+        if (k > room) k = room;
+        if (k > sizeof back) k = sizeof back;
+        if (mdbg_copyin(g_pid, s + off, a, k) != 0 || !gm_rd(a, back, k) || memcmp(back, s + off, k)) return 0;
+        off += k;
+    }
+    return 1;
+}
+
+#include "wheel.h"
+
 static int title_of(pid_t pid, char *out) {
     uint8_t info[0x100];
     memset(info, 0, sizeof info);
@@ -270,18 +309,26 @@ static uint64_t lib_sym(const char *const *libs, const char *nid) {
 }
 static const char *const k_libkernel[] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx", NULL};
 static const char *const k_libaudio[] = {"libSceAudioOut.sprx", NULL};
+static const char *const k_libpad[] = {"libScePad.sprx", NULL};
 
 // ------------------------------------------------------------------- config
 
 #define CFG_VERSION 3   // sube cuando cambian los valores por defecto: la config vieja se reescribe
 
-#define VOL_DEFAULT 60  // el volumen predeterminado del mod
+#define VOL_DEFAULT 45  // el volumen predeterminado del mod: el preset Normal
+
+static const struct { uint32_t v; const char *name; } k_presets[] = {{20, "Bajo"}, {45, "Normal"}, {80, "Alto"}, {100, "Max"}};
+#define NPRESETS (sizeof k_presets / sizeof k_presets[0])
 
 struct cfg {
     uint32_t mode, mix, chime_ms, delay_ms, latency_ms, need_radio_on, off;
     uint32_t volume;       // 0..100, el numero del menu
     uint32_t dyn;          // volumen dinamico: 1 = bajar cuando el juego baja la radio (dialogos, locutor)
     uint32_t dialog;       // 0..200 %: cuanto bajar (100 = igual que el juego)
+    float hold;            // segundos sin que nadie hable antes de volver a subir
+    uint32_t vib;          // 1 = el mando vibra con el subwoofer
+    uint32_t vib_level;    // 0..100
+    uint32_t wheel;        // 1 = opciones en la rueda de radio del juego
     float gain[RS_NCH];
     uint32_t map[RS_NCH];
 };
@@ -293,7 +340,8 @@ static void cfg_defaults(struct cfg *c) {
     c->mode = RS_MODE_SUMAR;
     c->mix = RS_MIX_TODOS;          // el que mejor sono en la app
     c->chime_ms = 400, c->delay_ms = 0, c->latency_ms = 13;
-    c->volume = VOL_DEFAULT, c->dyn = 1, c->dialog = 100;
+    c->volume = VOL_DEFAULT, c->dyn = 1, c->dialog = 100, c->hold = DK_HOLD;
+    c->vib = 1, c->vib_level = 60, c->wheel = 1;
     c->need_radio_on = 1;
     const float g[RS_NCH] = {1.0f, 1.0f, 0.8f, 0.0f, 0.9f, 0.9f, 0.9f, 0.9f};
     for (unsigned k = 0; k < RS_NCH; k++) c->gain[k] = g[k], c->map[k] = k;
@@ -313,6 +361,10 @@ static int cfg_set(struct cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "volumen")) c->volume = (uint32_t)(clampf(f, 0, 100) + 0.5f);
     else if (!strcmp(k, "dinamico")) c->dyn = atoi(v) != 0;
     else if (!strcmp(k, "dialogos")) c->dialog = (uint32_t)clampf(f, 0, 200);
+    else if (!strcmp(k, "espera_dialogo")) c->hold = clampf(f, 0, 10);
+    else if (!strcmp(k, "vibracion")) c->vib = atoi(v) != 0;
+    else if (!strcmp(k, "vibracion_nivel")) c->vib_level = (uint32_t)(clampf(f, 0, 100) + 0.5f);
+    else if (!strcmp(k, "rueda")) c->wheel = atoi(v) != 0;
     else if (!strcmp(k, "frontales")) c->gain[RS_FL] = c->gain[RS_FR] = clampf(f, 0, 2);
     else if (!strcmp(k, "centro")) c->gain[RS_C] = clampf(f, 0, 2);
     else if (!strcmp(k, "lfe")) c->gain[RS_LFE] = clampf(f, 0, 2);
@@ -355,10 +407,10 @@ static int cfg_parse(struct cfg *c, char *text) {
 
 static void cfg_log(const char *why) {
     const struct cfg *c = &g_cfg;
-    L("config (%s): modo %s, mezcla %s, volumen %u, dinamico %u (dialogos %u%%), ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
+    L("config (%s): modo %s, mezcla %s, volumen %u, dinamico %u (dialogos %u%%, espera %.1f s), vibracion %u (%u%%), rueda %u, ganancias %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f, "
       "retardo %u ms, latencia %u ms, tono %u ms, mapa %u%u%u%u%u%u%u%u, exigir_radio %u, apagar %u",
       why, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar", c->mix == RS_MIX_TODOS ? "todos" : "envolvente",
-      c->volume, c->dyn, c->dialog, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
+      c->volume, c->dyn, c->dialog, c->hold, c->vib, c->vib_level, c->wheel, c->gain[0], c->gain[1], c->gain[2], c->gain[3], c->gain[4], c->gain[5], c->gain[6], c->gain[7],
       c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2], c->map[3], c->map[4], c->map[5],
       c->map[6], c->map[7], c->need_radio_on, c->off);
 }
@@ -366,7 +418,7 @@ static void cfg_log(const char *why) {
 // Escribe config.txt con los valores actuales (el menu web guarda solo).
 static void cfg_save(void) {
     const struct cfg *c = &g_cfg;
-    char b[2048];
+    char b[4096];
     int n = snprintf(b, sizeof b,
         "# radio-surround. Se cambia desde el menu web (http://IP-DE-LA-PS5:8080) o a mano:\n"
         "# se relee sola cada 2 segundos.\n"
@@ -376,16 +428,25 @@ static void cfg_save(void) {
         "#        mod agrega centro y traseros.\n"
         "# reemplazar: se silencia la radio del juego y el mod saca todos los canales.\n"
         "modo=%s\n"
-        "# todos: L y R tal cual en los traseros. envolvente: mid +- side (mas abierto).\n"
+        "# todos: L y R tal cual en los traseros. envolvente: mid +- side (inmersivo).\n"
         "mezcla=%s\n"
         "\n"
-        "# Volumen general del mod, de 0 a 100.\n"
+        "# Volumen general del mod, de 0 a 100. Presets: 20 bajo, 45 normal, 80 alto, 100 max.\n"
         "volumen=%u\n"
         "# Volumen dinamico: 1 = bajar la musica cuando habla un acompanante o el locutor.\n"
         "dinamico=%u\n"
         "# Cuanto bajarla, en %%:\n"
         "# 0 = nada, 100 = lo mismo que el juego, 200 = el doble.\n"
         "dialogos=%u\n"
+        "# Segundos sin que nadie hable antes de volver a subir (0 a 10).\n"
+        "espera_dialogo=%.1f\n"
+        "\n"
+        "# 1 = el mando vibra al ritmo del subwoofer. Nivel de 0 a 100.\n"
+        "vibracion=%u\nvibracion_nivel=%u\n"
+        "\n"
+        "# 1 = opciones en la rueda de radio del juego: triangulo cambia el volumen,\n"
+        "# cuadrado la mezcla, y cuadrado mantenido la vibracion.\n"
+        "rueda=%u\n"
         "\n"
         "# Ganancia por grupo de parlantes, de 0 a 2.\n"
         "frontales=%.2f\ncentro=%.2f\nlfe=%.2f\nlaterales=%.2f\ntraseros=%.2f\n"
@@ -406,13 +467,16 @@ static void cfg_save(void) {
         "# 1 = apagar el mod (el juego vuelve a sonar normal).\n"
         "apagar=%u\n",
         CFG_VERSION, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
-        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dyn, c->dialog, c->gain[RS_FL], c->gain[RS_C],
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dyn, c->dialog, c->hold, c->vib, c->vib_level, c->wheel,
+        c->gain[RS_FL], c->gain[RS_C],
         c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0],
         c->map[1], c->map[2], c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->need_radio_on, c->off);
+    if (n >= (int)sizeof b) { L("config: demasiado larga, no la guardo"); return; }
     int fd = open(CFG_ ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) { L("config: no se pudo escribir (%d)", errno); return; }
-    write(fd, b, (size_t)n);
+    const int ok = write(fd, b, (size_t)n) == n;
     close(fd);
+    if (!ok) { L("config: no se pudo escribir entera (%d): queda la anterior", errno); return; }
     rename(CFG_ ".tmp", CFG_);
     struct stat sb;
     if (stat(CFG_, &sb) == 0) g_cfg_mtime = sb.st_mtime;   // no releer lo que acabamos de escribir
@@ -433,16 +497,18 @@ static int cfg_load(void) {
     struct cfg c;
     cfg_defaults(&c);
     int ver = 0;
+    ssize_t got = 0;
     int fd = open(CFG_, O_RDONLY);
     if (fd >= 0) {
         char *buf = calloc(1, 8192);
         if (buf) {
-            read(fd, buf, 8191);
+            got = read(fd, buf, 8191);
             ver = cfg_parse(&c, buf);
             free(buf);
         }
         close(fd);
     }
+    if (got <= 0 && g_cfg.latency_ms) return 0;   // a medio copiar: queda la que estaba
     if (ver < CFG_VERSION) {
         // Config de una version anterior. El volumen cambio de escala (0..100) y la radio
         // encendida paso a ser obligatoria: esos dos toman el valor nuevo. De la v2 se
@@ -490,11 +556,34 @@ static int window_free(uint64_t g) {
     return 1;
 }
 
+// El permiso de ejecucion del bloque. Recien hecho el mmap a veces el kernel lo niega un
+// rato: la v4 lo probaba una sola vez y no reintentaba hasta reabrir el juego.
+static int make_rwx(uint64_t block) {
+    for (int k = 0; k < 25; k++) {
+        if (k) idle_s(0.2);
+        if (kernel_set_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE, 7) == 0 &&
+            kernel_get_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE) == 7) {
+            if (k) L("bloque en RWX al intento %d", k + 1);
+            return 1;
+        }
+    }
+    L("no se pudo poner el bloque en RWX (proteccion %d)", kernel_get_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE));
+    return 0;
+}
+
+// Un bloque pedido por nosotros que quedo sin usar (una instalacion a medias): mapeado,
+// legible, en nuestra direccion y todo en cero.
+static int is_orphan(uint64_t b) {
+    static uint8_t page[4096];
+    for (uint64_t o = 0; o < RS_BLOCK_SIZE; o += sizeof page)
+        if (!gm_rd(b + o, page, sizeof page) || !all_are(page, 0, sizeof page)) return 0;
+    return 1;
+}
+
 // El bootstrap de radio305 (block_mapper.cpp, mapAt): el hilo de audio del juego
-// llama a su propio mmap. Devuelve 1 si quedo el bloque, 0 si no (*retry: probar
-// de nuevo mas tarde), -1 si el mmap rechazo esa direccion (probar la siguiente).
-static int boot_map(uint64_t block, int *retry) {
-    *retry = 0;
+// llama a su propio mmap. Devuelve 1 si quedo el bloque, 0 si no (probar de nuevo
+// mas tarde), -1 si el mmap rechazo esa direccion (probar la siguiente).
+static int boot_map(uint64_t block) {
     const uint64_t fn_mmap = lib_sym(k_libkernel, NID_MMAP);
     const uint64_t fn_mprot = lib_sym(k_libkernel, NID_MPROTECT), fn_err = lib_sym(k_libkernel, NID_ERROR);
     uint64_t got_mprot = 0, got_err = 0;
@@ -503,7 +592,6 @@ static int boot_map(uint64_t block, int *retry) {
     if (!fn_mmap || !fn_mprot || fn_mprot != got_mprot || !fn_err || fn_err != got_err) {
         L("libkernel: mmap %#lx, mprotect %#lx (GOT %#lx), __error %#lx (GOT %#lx): no coinciden con el juego",
           fn_mmap, fn_mprot, got_mprot, fn_err, got_err);
-        *retry = 1;
         return 0;
     }
     uint64_t gap = 0;
@@ -516,14 +604,13 @@ static int boot_map(uint64_t block, int *retry) {
 
     const uint64_t slot = g_base + RVA_WP_VTABLE;
     uint64_t old = 0;
-    if (!rd64(slot, &old) || !old || old == gap) { *retry = 1; L("bootstrap: slot 0 ilegible"); return 0; }
+    if (!rd64(slot, &old) || !old || old == gap) { L("bootstrap: slot 0 ilegible"); return 0; }
     const int p0 = kernel_get_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot);
     if (p0 < 0) { L("bootstrap: proteccion del hueco ilegible"); return 0; }
     if (kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, 7) != 0 ||
         kernel_get_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot) != 7) {
         kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, p0);
         L("bootstrap: sin RWX para el hueco (pasa recien arrancado el juego)");
-        *retry = 1;
         return 0;
     }
     uint8_t img[sizeof kBoot], back[sizeof kBoot], zero[sizeof kBoot];
@@ -539,7 +626,6 @@ static int boot_map(uint64_t block, int *retry) {
         wr(gap, zero, sizeof zero);
         kernel_set_vmem_protection(g_pid, (intptr_t)gap, sizeof kBoot, p0);
         L("bootstrap: no se pudo escribir");
-        *retry = 1;
         return 0;
     }
     L("bootstrap en %#lx (proteccion %d), bloque pedido en %#lx", gap, p0, block);
@@ -569,15 +655,10 @@ static int boot_map(uint64_t block, int *retry) {
     } else {
         L("bootstrap: quedo en su lugar (flag %u, slot %s)", flag, restored ? "restaurado" : "cambiado por otro");
     }
-    if (flag == 0) { L("bootstrap: ninguna llamada de audio en 5 s (juego en pausa o cargando?)"); *retry = 1; return 0; }
+    if (flag == 0) { L("bootstrap: ninguna llamada de audio en 5 s (juego en pausa o cargando?)"); return 0; }
     L("mmap del juego devolvio %#lx (errno %u) en %.1f ms", result, err, took * 1000);
     if (result != block) return -1;
-    if (kernel_set_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE, 7) != 0 ||
-        kernel_get_vmem_protection(g_pid, (intptr_t)block, RS_BLOCK_SIZE) != 7) {
-        L("no se pudo poner el bloque en RWX");
-        return 0;
-    }
-    return 1;
+    return make_rwx(block);
 }
 
 static void cfg_to_state(struct rs_state *s, const struct cfg *c) {
@@ -591,6 +672,26 @@ static void cfg_to_state(struct rs_state *s, const struct cfg *c) {
     s->master = vol_gain(c->volume);
     memcpy(s->gain, c->gain, sizeof s->gain);
     memcpy(s->map, c->map, sizeof s->map);
+    s->vib_on = c->vib;
+    s->vib_gain = (float)c->vib_level / 100.0f;
+}
+
+static struct wheel g_wheel;
+
+// Lo que se lee debajo del nombre de cada emisora en la rueda.
+static const char *vol_name(uint32_t v) {
+    for (size_t i = 0; i < NPRESETS; i++) if (k_presets[i].v == v) return k_presets[i].name;
+    return NULL;
+}
+static const char *mix_name(uint32_t mix) { return mix == RS_MIX_TODOS ? "Todos los parlantes" : "Envolvente (inmersivo)"; }
+static void wheel_text(void) {
+    char b[160], v[24];
+    const char *n = vol_name(g_cfg.volume);
+    if (n) snprintf(v, sizeof v, "%s (%u)", n, g_cfg.volume);
+    else snprintf(v, sizeof v, "%u", g_cfg.volume);
+    snprintf(b, sizeof b, "~INPUT_SCRIPT_RUP~ Volumen: %s~n~~INPUT_SCRIPT_RLEFT~ %s~n~~INPUT_SCRIPT_RLEFT~ (mantener) Vibracion: %s", v,
+             mix_name(g_cfg.mix), g_cfg.vib ? "si" : "no");
+    wheel_options(&g_wheel, b);
 }
 
 // Escribe la configuracion en un bloque que ya corre (campo por campo, sin pisar contadores).
@@ -607,6 +708,9 @@ static void push_cfg(void) {
     wr(SVA(master), &s.master, 4);
     wr(SVA(gain), s.gain, sizeof s.gain);
     wr(SVA(map), s.map, sizeof s.map);
+    wr(SVA(vib_gain), &s.vib_gain, 4);
+    wr(SVA(vib_on), &s.vib_on, 4);
+    wheel_text();
     wr(SVA(enabled), &s.enabled, 4);
     uint32_t running = 0, flag = 0, quit_was = 0;
     rd(SVA(running), &running, 4);
@@ -664,6 +768,8 @@ static int install(void) {
         push_cfg();
         return 1;
     }
+    for (int i = 0; i < NBLOCKS; i++)     // nunca instalar dos veces por una lectura fallida
+        if (old == block_for(i)) { L("slot 0 apunta a nuestro bloque %#lx pero no se puede leer: reintento", old); return 0; }
 
     // 2. instalacion nueva
     if (old != gen) L("slot 0 no es GenerateFrame (%#lx, otro mod?): me encadeno adelante", old);
@@ -671,8 +777,9 @@ static int install(void) {
     const uint64_t fn_usleep = lib_sym(k_libkernel, NID_USLEEP);
     const uint64_t fn_init = lib_sym(k_libaudio, NID_AO_INIT), fn_open = lib_sym(k_libaudio, NID_AO_OPEN);
     const uint64_t fn_output = lib_sym(k_libaudio, NID_AO_OUTPUT), fn_close = lib_sym(k_libaudio, NID_AO_CLOSE);
+    const uint64_t fn_vib = lib_sym(k_libpad, NID_PAD_VIBRATION);
     L("funciones en el juego: scePthreadCreate %#lx, sceKernelUsleep %#lx, sceAudioOutInit %#lx, Open %#lx, "
-      "Output %#lx, Close %#lx", fn_thread, fn_usleep, fn_init, fn_open, fn_output, fn_close);
+      "Output %#lx, Close %#lx, scePadSetVibration %#lx", fn_thread, fn_usleep, fn_init, fn_open, fn_output, fn_close, fn_vib);
     if (!fn_thread || !fn_open || !fn_output) {
         L("faltan funciones en el proceso del juego: no instalo");
         return 0;
@@ -682,15 +789,18 @@ static int install(void) {
     for (int i = 0; i < NBLOCKS && !block; i++) {
         const uint64_t b = block_for(i);
         if (kernel_get_vmem_protection(g_pid, (intptr_t)b, RS_BLOCK_SIZE) >= 0) {
-            L("%#lx ya esta ocupado por otra cosa: no lo uso", b);
-            continue;
+            if (!is_orphan(b)) { L("%#lx ya esta ocupado por otra cosa: no lo uso", b); continue; }
+            L("%#lx quedo pedido de un intento anterior: lo uso", b);
+            if (!make_rwx(b)) return 0;
+            block = b;
+            break;
         }
-        int retry = 0;
-        int r = boot_map(b, &retry);
+        const int r = boot_map(b);
         if (r == 1) block = b;
-        else if (r == 0) return retry ? 0 : -1;
+        else if (r == 0) return 0;
     }
-    if (!block) { L("no hay lugar para el bloque"); return -1; }
+    if (!block) { L("no hay lugar para el bloque"); return 0; }
+    if (!rd64(slot, &old) || !old) { L("slot 0 ilegible"); return 0; }
 
     if (sizeof kIngame > RS_CODE_MAX) { L("imagen demasiado grande"); return -1; }
     struct rs_state s;
@@ -699,7 +809,7 @@ static int install(void) {
     s.mixer = g_base + RVA_MIXER;
     s.mgr = g_base + RVA_RADIO_MGR;
     s.fn_thread = fn_thread, s.fn_usleep = fn_usleep, s.fn_init = fn_init;
-    s.fn_open = fn_open, s.fn_output = fn_output, s.fn_close = fn_close;
+    s.fn_open = fn_open, s.fn_output = fn_output, s.fn_close = fn_close, s.fn_vib = fn_vib;
     s.out_buf = block + RS_OFF_OUT;
     s.pool_off = OFF_MIXER_POOL;
     s.off_tuned = OFF_TUNED, s.off_vehicle = OFF_VEHICLE, s.off_radio_on = OFF_RADIO_ON;
@@ -874,6 +984,7 @@ static void duck_poll(void) {
     if (!rd(SVA(wpos), &w1, 4) || w1 - w0 > 3 * RS_GRAIN) return;   // tardo demasiado: no se sabe de que tick es
     const int nt = 3 + (int)((w1 - w0) / RS_GRAIN);
     if (!read_ticks(w1, nt, ticks)) return;
+    g_duck.now = now_s(), g_duck.hold = g_cfg.hold;
     if (n && duck_track(&g_duck, cand, ticks, nt)) {
         struct trace *r = &g_trace[g_ntrace++ % NTRACE];
         memset(r, 0, sizeof *r);
@@ -937,8 +1048,11 @@ static const char *thr_name(uint32_t f) {
     return f == RS_THR_NONE ? "sin crear" : f == RS_THR_CREATING ? "creandose" : f == RS_THR_OK ? "creado" : "fallo";
 }
 
+static struct srv g_srv;
+static uint64_t g_got_vib;      // VA del import de vibracion ya enganchado (0 = no)
+
 static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, uint32_t sound) {
-    char b[3072];
+    char b[4096];
     int n = snprintf(b, sizeof b,
                      "radio-surround (%s), pid del juego %d, bloque %#lx\n"
                      "\n[juego]\n  vehiculo %#lx, radio %u, emisora sintonizada %u, activo %u\n"
@@ -950,15 +1064,25 @@ static void write_status(const struct rs_state *s, uint64_t veh, uint32_t on, ui
                      "\n[volumen]\n  menu %u de 100, volumen dinamico %s, la radio al %.0f%%, aplicado %.3f\n"
                      "  medidor: %d buffers elegidos, %d opinan, %d legibles, %d barridos\n"
                      "  muestras invalidas frenadas: %u al capturar, %u al sacar\n"
+                     "\n[buffer]\n  pedido %u ms, margen automatico %u frames, microcortes %u\n"
+                     "\n[mando]\n  vibracion %s (%u%%), handle %#x, hilo %s, ahora %u, mandadas %u, rc %#x, errores seguidos %u\n"
+                     "  llamadas del juego %u, ultima %u/%u, gancho %#lx\n"
+                     "\n[rueda]\n  %s, abierta %d, emisoras %u, refrescos %u, fallas %u%s\n"
+                     "\n[web]\n  puerto %d, abierto %d veces\n"
                      "\n[salida]\n  picos por indice: 0=%.3f 1=%.3f 2=%.3f 3=%.3f 4=%.3f 5=%.3f 6=%.3f 7=%.3f\n",
                      BUILD, (int)g_pid, g_block, veh, on, sound, s->active, s->calls, s->hits, s->ticks, s->foreign,
                      s->switches, s->nch_seen, s->peak_in, s->zeroed, thr_name(s->thr_flag), s->thr_rc,
                      (unsigned)s->init_rc, (unsigned)s->open_rc, s->running, s->blocks, s->out_err,
                      (unsigned)s->last_out_rc, s->playing, s->primes, s->under, s->over, (int)(s->wpos - s->rpos),
                      g_cfg.volume, g_cfg.dyn ? "si" : "no", g_duck_now * 100, s->vol, g_duck.n, g_duck.voters, g_nbuf, g_sweeps,
-                     s->bad_in, s->bad_out, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
+                     s->bad_in, s->bad_out, g_cfg.latency_ms, s->lat_extra, s->jitters,
+                     g_cfg.vib ? "si" : "no", g_cfg.vib_level, (unsigned)s->pad_handle, thr_name(s->vthr_flag), s->rumble,
+                     s->vib_sent, (unsigned)s->vib_rc, s->vib_err, s->vib_calls, s->game_vib & 255u, s->game_vib >> 8 & 255u, g_got_vib,
+                     g_cfg.wheel ? "activada" : "desactivada", g_wheel.open, g_wheel.n, g_wheel.served, g_wheel.fails,
+                     g_wheel.off ? ", sin refresco en vivo" : "", g_srv.port, g_srv.opens, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4], s->peak[5], s->peak[6], s->peak[7]);
     int fd = open(STATUS_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd >= 0) { write(fd, b, n); close(fd); }
+    if (n > (int)sizeof b - 1) n = sizeof b - 1;
+    if (fd >= 0) { write(fd, b, (size_t)n); close(fd); }
 }
 
 // ------------------------------------------------------------- menu web
@@ -968,27 +1092,9 @@ static struct rs_state g_snap;          // ultima lectura del estado en el juego
 static int g_snap_ok;
 static uint64_t g_veh;
 static uint32_t g_sound = 0xFFFF, g_active, g_on;
-static int g_srv = -1;
 
-static void http_start(void) {
-    g_srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_srv < 0) { L("sin socket para el menu web"); return; }
-    int on = 1;
-    setsockopt(g_srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons(WEB_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(g_srv, (struct sockaddr *)&a, sizeof a) != 0) {
-        L("el puerto %d esta ocupado: sin menu web", WEB_PORT);
-        close(g_srv);
-        g_srv = -1;
-        return;
-    }
-    listen(g_srv, 4);
-    fcntl(g_srv, F_SETFL, fcntl(g_srv, F_GETFL, 0) | O_NONBLOCK);
-    // La IP de la consola: un socket UDP "conectado" no manda nada, solo fija la ruta.
+// La direccion del menu. Un socket UDP "conectado" no manda nada, solo fija la ruta.
+static void web_announce(int toast) {
     char ip[32] = "IP-DE-LA-PS5";
     int u = socket(AF_INET, SOCK_DGRAM, 0);
     if (u >= 0) {
@@ -1004,13 +1110,25 @@ static void http_start(void) {
         }
         close(u);
     }
-    L("menu web en http://%s:%d", ip, WEB_PORT);
-    notify("Radio surround: menu en http://%s:%d", ip, WEB_PORT);
+    if (!g_srv.port) {
+        L("menu web: sin puerto por ahora");
+        if (toast) notify("Radio surround: el menu web no pudo abrirse, sigo intentando");
+    } else if (toast) notify("Radio surround: menu en http://%s:%d", ip, g_srv.port);
+    else L("menu web en http://%s:%d", ip, g_srv.port);
+}
+
+// Salir dejando el juego como estaba: los nombres de la rueda. El hook queda encadenado y
+// deja de capturar solo.
+static void quit_clean(const char *why) {
+    L("salgo: %s", why);
+    if (g_wheel.on) wheel_restore(&g_wheel);
+    srv_close(&g_srv);
+    _exit(0);
 }
 
 static void send_all(int c, const char *b, size_t n) {
     for (size_t o = 0; o < n;) {
-        ssize_t w = send(c, b + o, n - o, 0);
+        ssize_t w = send(c, b + o, n - o, MSG_NOSIGNAL);
         if (w <= 0) break;
         o += (size_t)w;
     }
@@ -1033,7 +1151,7 @@ static const char *const k_diag_name[2] = {"mod", "app"};
 static int send_big(int c, const char *b, size_t n) {
     int idle = 0;
     for (size_t o = 0; o < n;) {
-        const ssize_t w = send(c, b + o, n - o > 65536 ? 65536 : n - o, 0);
+        const ssize_t w = send(c, b + o, n - o > 65536 ? 65536 : n - o, MSG_NOSIGNAL);
         if (g_block) renew_lease();
         if (w > 0) o += (size_t)w, idle = 0;
         else if (w == 0 || (errno != EAGAIN && errno != EINTR) || ++idle > 20) return 0;
@@ -1132,35 +1250,40 @@ static int state_json(char *j, size_t cap) {
     const float fill_ms = ok ? (float)(int)(s->wpos - s->rpos) / 48.0f : 0.0f;
     return snprintf(j, cap,
         "{\"build\":\"%s\",\"fase\":\"%s\",\"instalado\":%d,"
-        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%u,\"dinamico\":%u,\"dialogos\":%u,\"frontales\":%.2f,\"centro\":%.2f,"
+        "\"cfg\":{\"modo\":\"%s\",\"mezcla\":\"%s\",\"volumen\":%u,\"dinamico\":%u,\"dialogos\":%u,"
+        "\"espera_dialogo\":%.1f,\"vibracion\":%u,\"vibracion_nivel\":%u,\"rueda\":%u,\"frontales\":%.2f,\"centro\":%.2f,"
         "\"lfe\":%.2f,\"laterales\":%.2f,\"traseros\":%.2f,\"retardo_ms\":%u,\"latencia_ms\":%u,\"tono_ms\":%u,"
         "\"mapa\":[%u,%u,%u,%u,%u,%u,%u,%u],\"apagar\":%u},"
         "\"juego\":{\"vehiculo\":%d,\"radio\":%u,\"nivel\":%.0f,\"medidor\":%d,\"emisora\":%u,\"activo\":%u},"
         "\"hilo\":{\"puerto\":\"%s\",\"abierto\":%d,\"bloques\":%u,\"faltantes\":%u,\"saltos\":%u,"
         "\"anillo_ms\":%.1f,\"velocidad\":%.4f},"
+        "\"buffer\":{\"extra_ms\":%.1f,\"microcortes\":%u},"
+        "\"mando\":{\"handle\":%d,\"hilo\":%u,\"ahora\":%u,\"mandadas\":%u,\"rc\":%d,\"errores\":%u,\"del_juego\":%u,\"gancho\":%d},"
+        "\"rueda\":{\"emisoras\":%u,\"refrescos\":%u,\"fallas\":%u,\"en_vivo\":%d},"
+        "\"web\":{\"puerto\":%d,\"aperturas\":%d},"
         "\"radio\":%.3f,\"picos\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}",
         BUILD, g_phase, ok, c->mode == RS_MODE_REEMPLAZAR ? "reemplazar" : "sumar",
-        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dyn, c->dialog, c->gain[RS_FL], c->gain[RS_C],
-        c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
+        c->mix == RS_MIX_TODOS ? "todos" : "envolvente", c->volume, c->dyn, c->dialog, c->hold, c->vib, c->vib_level, c->wheel,
+        c->gain[RS_FL], c->gain[RS_C], c->gain[RS_LFE], c->gain[RS_SL], c->gain[RS_BL], c->delay_ms, c->latency_ms, c->chime_ms, c->map[0], c->map[1], c->map[2],
         c->map[3], c->map[4], c->map[5], c->map[6], c->map[7], c->off, g_veh != 0, g_on, g_duck_now * 100, g_duck.voters,
         g_sound, g_active, port,
         ok && s->open_rc > 0, ok ? s->blocks : 0, ok ? s->under : 0, ok ? s->over : 0, fill_ms,
-        ok ? s->step : 1.0f, ok ? s->peak_in : 0.0f, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4],
+        ok ? s->step : 1.0f, ok ? (float)s->lat_extra / 48.0f : 0.0f, ok ? s->jitters : 0,
+        ok ? s->pad_handle : 0, ok ? s->vthr_flag : 0, ok ? s->rumble : 0, ok ? s->vib_sent : 0, ok ? s->vib_rc : 0,
+        ok ? s->vib_err : 0, ok ? s->vib_calls : 0, g_got_vib != 0,
+        g_wheel.n, g_wheel.served, g_wheel.fails, !g_wheel.off, g_srv.port, g_srv.opens, ok ? s->peak_in : 0.0f, s->peak[0], s->peak[1], s->peak[2], s->peak[3], s->peak[4],
         s->peak[5], s->peak[6], s->peak[7]);
 }
 
 
-static void http_poll(void) {
-    if (g_srv < 0) return;
-    int c = accept(g_srv, NULL, NULL);
-    if (c < 0) return;
-    // En FreeBSD el socket aceptado hereda O_NONBLOCK: volverlo bloqueante, con tope.
-    int fl = fcntl(c, F_GETFL, 0);
-    if (fl >= 0) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
-    struct timeval tv = {0, 150000};
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+static void lock_poll(void);
 
+static void http_poll(void) {
+    lock_poll();
+    int reopened = 0;
+    const int port = g_srv.port, c = srv_accept(&g_srv, &reopened);
+    if (reopened) web_announce(g_srv.port && g_srv.port != port);
+    if (c < 0) return;
     char req[2048];
     ssize_t n = recv(c, req, sizeof req - 1, 0);
     if (n <= 0) { close(c); return; }
@@ -1173,8 +1296,11 @@ static void http_poll(void) {
     char *q = strchr(path, '?');
     if (q) *q++ = 0;
 
-    char j[2048];
-    if (!strcmp(path, "/api/state")) {
+    char j[4096];
+    if (!strcmp(path, "/api/ping")) {      // el mod se prueba a si mismo (srv.h)
+        respond(c, "text/plain", "ok", 2);
+        srv_pong(&g_srv);
+    } else if (!strcmp(path, "/api/state")) {
         int jn = state_json(j, sizeof j);
         respond(c, "application/json", j, (size_t)(jn < (int)sizeof j ? jn : (int)sizeof j - 1));
     } else if (!strcmp(path, "/api/set")) {
@@ -1228,9 +1354,8 @@ static void http_poll(void) {
         // queda en el juego y deja de capturar solo cuando vence el permiso.
         respond(c, "application/json", "{\"ok\":1}", 8);
         close(c);
-        L("salida pedida desde el menu web");
         usleep(150000);
-        _exit(0);
+        quit_clean("pedido desde el menu web");
     } else {
         respond(c, "text/html; charset=utf-8", RS_PAGE, sizeof RS_PAGE - 1);
     }
@@ -1246,6 +1371,127 @@ static void idle_s(double secs) {
     } while (now_s() < end);
 }
 
+// ---- lo que se levanta solo mientras el juego vive
+static struct {
+    int dead, dead_slot, bad_out, launches, restarting, got_said;
+    double next_launch, next_vib;
+    uint32_t calls, blocks, out_err;
+    int32_t pad;
+} g_fix;
+
+// El juego llama a scePadSetVibration por su tabla de imports: se cambia por la nuestra,
+// que suma la musica. Sin esto, cada llamada del juego pisaria la vibracion de la musica.
+static void hook_vibration(const struct rs_state *s) {
+    if (!s->fn_vib || !s->vib_entry || g_got_vib || g_fix.got_said) return;
+    uint64_t v = 0, at = 0;
+    if (rd64(g_base + RVA_GOT_VIB, &v) && (v == s->fn_vib || v == s->vib_entry)) at = g_base + RVA_GOT_VIB;
+    static uint64_t q[512];
+    for (uint64_t o = RVA_GOT_FIRST; !at && o < RVA_GOT_LAST; o += sizeof q) {
+        if (!gm_rd(g_base + o, q, sizeof q)) continue;
+        for (int i = 0; i < 512 && !at; i++) if (q[i] == s->fn_vib || q[i] == s->vib_entry) at = g_base + o + (uint64_t)i * 8, v = q[i];
+    }
+    if (!at) {
+        g_fix.got_said = 1;
+        L("mando: no encuentro la vibracion en los imports del juego: vibra igual, pero el juego puede pisarla");
+        return;
+    }
+    if (v != s->vib_entry && !gm_wr(at, &s->vib_entry, 8)) {
+        if (rd64(at, &v) && v != s->vib_entry && v != s->fn_vib) gm_wr(at, &s->fn_vib, 8);
+        g_fix.got_said = 1;
+        L("mando: no se pudo cambiar el import de vibracion (%#lx)", at);
+        return;
+    }
+    g_got_vib = at;
+    L("mando: vibracion del juego y de la musica juntas (import en %#lx)", at);
+}
+
+// Una vez por segundo, con el estado recien leido.
+static void keep_alive(const struct rs_state *s, double t) {
+    const uint32_t calls = s->calls - g_fix.calls, blocks = s->blocks - g_fix.blocks, errs = s->out_err - g_fix.out_err;
+    g_fix.calls = s->calls, g_fix.blocks = s->blocks, g_fix.out_err = s->out_err;
+
+    int32_t h = 0;
+    if (gm_rd(g_base + WH_RVA_PAD0 + WH_PAD_HANDLE, &h, 4) && h != s->pad_handle) {
+        const uint32_t zero = 0;
+        wr(SVA(vib_err), &zero, 4);
+        wr(SVA(pad_handle), &h, 4);
+        if (h != g_fix.pad) L("mando: handle %#x", (unsigned)h);
+        g_fix.pad = h;
+    }
+    if (s->vib_err > 100 && t >= g_fix.next_vib) {      // el codigo del juego deja de insistir a los 100 errores
+        const uint32_t zero = 0;
+        if (!g_fix.next_vib) L("mando: scePadSetVibration da error %#x; pruebo de nuevo cada minuto", (unsigned)s->vib_rc);
+        g_fix.next_vib = t + 60;
+        wr(SVA(vib_err), &zero, 4);
+    }
+    hook_vibration(s);
+    if (g_cfg.off) { g_fix.dead = g_fix.bad_out = 0; return; }
+
+    // El hilo de audio termino sin que se lo pidieran, o el puerto quedo dando error
+    // (pasa si la consola estuvo en reposo): cerrarlo y pedir otro.
+    const int ended = s->thr_flag == RS_THR_FAILED || (s->thr_flag == RS_THR_OK && !s->running && (!s->quit || g_fix.restarting));
+    g_fix.dead = ended ? g_fix.dead + 1 : 0;
+    g_fix.bad_out = s->running && blocks && errs >= blocks ? g_fix.bad_out + 1 : 0;
+    if (g_fix.bad_out >= 3 && !s->quit) {
+        const uint32_t one = 1;
+        L("el puerto de audio da error %#x hace %d s: lo cierro y abro otro", (unsigned)s->last_out_rc, g_fix.bad_out);
+        wr(SVA(quit), &one, 4);
+        g_fix.restarting = 1, g_fix.bad_out = 0;
+    }
+    if (g_fix.dead >= 2 && calls && t >= g_fix.next_launch && g_fix.launches < 40) {
+        const uint32_t zero = 0;
+        g_fix.launches++, g_fix.dead = 0, g_fix.restarting = 0;
+        g_fix.next_launch = t + (g_fix.launches < 10 ? 5 : 60);
+        L("pido un hilo de audio nuevo (intento %d; rc %d, open %#x)", g_fix.launches, s->thr_rc, (unsigned)s->open_rc);
+        wr(SVA(quit), &zero, 4);
+        wr(SVA(thr_flag), &zero, 4);
+    }
+
+    // Nadie llama al hook pero el audio corre: si otro mod dejo la funcion original en el
+    // slot, volver a ponerse. Con cualquier otra cosa ahi no se toca: podria llamarnos y
+    // quedar en un circulo.
+    g_fix.dead_slot = !calls && blocks ? g_fix.dead_slot + 1 : 0;
+    if (g_fix.dead_slot == 3) {
+        const uint64_t slot = g_base + RVA_WP_VTABLE, gen = g_base + RVA_WP_GENERATE;
+        uint64_t cur = 0;
+        if (rd64(slot, &cur) && cur == gen && wr(SVA(old), &gen, 8) && wr(slot, &g_block, 8))
+            L("el slot 0 habia vuelto al original: me puse de nuevo");
+        else if (cur != g_block) L("el slot 0 tiene %#lx y ya no nos llama", cur);
+    }
+}
+
+// ---- opciones en la rueda de radio del juego
+static double g_ask_t;              // hay que contar un cambio que quiza no se vio en la rueda
+static uint32_t g_ask_served;
+static char g_ask[96];
+
+static void wheel_turn(uint64_t mgr, uint64_t stn, int in_car) {
+    const double t = now_s();
+    const int ev = wheel_step(&g_wheel, mgr, stn, in_car && g_cfg.wheel && !g_cfg.off, t);
+    if (ev == WH_VOL) {
+        size_t i = 0;
+        while (i < NPRESETS && k_presets[i].v <= g_cfg.volume) i++;
+        i %= NPRESETS;
+        g_cfg.volume = k_presets[i].v;
+        snprintf(g_ask, sizeof g_ask, "Volumen de la radio: %s (%u)", k_presets[i].name, k_presets[i].v);
+    } else if (ev == WH_MIX) {
+        g_cfg.mix = g_cfg.mix == RS_MIX_TODOS ? RS_MIX_ENVOLVENTE : RS_MIX_TODOS;
+        snprintf(g_ask, sizeof g_ask, "Radio: %s", mix_name(g_cfg.mix));
+    } else if (ev == WH_VIB) {
+        g_cfg.vib = !g_cfg.vib;
+        snprintf(g_ask, sizeof g_ask, "Vibracion con la musica: %s", g_cfg.vib ? "si" : "no");
+    }
+    if (ev != WH_NONE) {
+        L("rueda: %s", g_ask);
+        push_cfg();
+        cfg_save();
+        g_ask_t = t + 1.2, g_ask_served = g_wheel.served;
+    } else if (g_ask_t > 0 && t >= g_ask_t) {
+        g_ask_t = 0;                 // si la rueda no lo mostro, un aviso de la consola
+        if (g_wheel.served == g_ask_served || !wheel_visible(&g_wheel, stn)) notify("%s", g_ask);
+    }
+}
+
 // Corre mientras el juego viva. Devuelve cuando el juego se cerro.
 static void watch(void) {
     struct rs_state s, prev;
@@ -1256,6 +1502,11 @@ static void watch(void) {
     int notified = 0, fails = 0, gone = 0, frozen = 0;
     double next_proc = 0, next_poll = 0, moved = now_s();
     uint32_t mov_calls = 0, mov_blocks = 0;
+    memset(&g_fix, 0, sizeof g_fix);
+    g_got_vib = 0, g_ask_t = 0;
+    wheel_reset(&g_wheel, g_base, g_block + RS_OFF_TXT);
+    wheel_recover(&g_wheel);
+    wheel_text();
     duck_begin();
     for (;;) {
         // Sigue vivo este juego? Se cerro, se cayo o ya hay uno nuevo: volver a empezar.
@@ -1300,6 +1551,7 @@ static void watch(void) {
         else if (g_duck_now != 1.0f) duck_push(1.0f), g_duck_low = 0;
         if (g_want_dump && active && g_nbuf > 0) g_want_dump = 0, duck_dump();
         renew_lease();
+        wheel_turn(mgr, stn, veh != 0);
 
         const double t = now_s();
         if (t >= next_cfg) {
@@ -1311,6 +1563,7 @@ static void watch(void) {
             if (rd(g_block + RS_OFF_STATE, &s, sizeof s)) {
                 write_status(&s, veh, on, sound);
                 g_snap = s, g_snap_ok = 1;
+                keep_alive(&s, now_s());
                 if (s.thr_flag != prev.thr_flag || s.open_rc != prev.open_rc || s.init_rc != prev.init_rc)
                     L("hilo %s (rc %d), sceAudioOutInit %#x, sceAudioOutOpen %#x", thr_name(s.thr_flag), s.thr_rc,
                       (unsigned)s.init_rc, (unsigned)s.open_rc);
@@ -1332,8 +1585,8 @@ static void watch(void) {
                 if (t >= next_line && !frozen) {
                     next_line = t + 10;
                     L("hook %u llamadas, %u de la emisora, %u ticks | hilo %u bloques, %u fallos, %u faltantes, "
-                      "%u saltos, anillo %d | volumen %.0f%% del normal (%d buffers) | picos radio %.2f C %.2f SL %.2f SR %.2f",
-                      s.calls, s.hits, s.ticks, s.blocks, s.out_err, s.under, s.over, (int)(s.wpos - s.rpos),
+                      "%u saltos, anillo %d (+%u) | vibracion %u | volumen %.0f%% del normal (%d buffers) | picos radio %.2f C %.2f SL %.2f SR %.2f",
+                      s.calls, s.hits, s.ticks, s.blocks, s.out_err, s.under, s.over, (int)(s.wpos - s.rpos), s.lat_extra, s.vib_sent,
                       g_duck_now * 100, g_duck.n, s.peak_in, s.peak[s.map[RS_C] & 7], s.peak[s.map[RS_SL] & 7], s.peak[s.map[RS_SR] & 7]);
                 }
                 prev = s;
@@ -1346,18 +1599,72 @@ static void watch(void) {
 
 // ------------------------------------------------------------------- main
 
-static int take_lock(void) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 1;
+// Una sola instancia. El candado es un puerto local; la v5 ademas lo atiende: si se carga
+// otra (la version nueva, por ejemplo), la que estaba se va sola y deja el lugar.
+static int g_lock = -1;
+
+static int lock_bind(void) {
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 0;
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons(LOCK_PORT);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return 0; }
-    listen(s, 1);
-    return 1;   // queda abierto a proposito mientras vivamos
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 2) != 0 || srv_nonblock(s) != 0) { close(s); return 0; }
+    g_lock = s;
+    return 1;
 }
+
+static int local_connect(int port) {
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct timeval tv = {0, 500000};
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) { close(s); return -1; }
+    return s;
+}
+
+// 1 = libre, 2 = habia otra instancia y se fue, 0 = hay otra y no se va.
+static int take_lock(void) {
+    if (lock_bind()) return 1;
+    const int a = local_connect(LOCK_PORT);           // v5: con esto alcanza
+    static const char bye[] = "GET /api/salir HTTP/1.0\r\n\r\n";
+    int b = -1, r = 0;
+    for (int k = 0; k < 60 && !r; k++) {
+        if (k == 10 && (b = local_connect(WEB_PORT)) >= 0) send(b, bye, sizeof bye - 1, MSG_NOSIGNAL);   // v2 a v4
+        sleep_s(0.1);
+        r = lock_bind() ? 2 : 0;
+    }
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    return r;
+}
+
+static void lock_poll(void) {
+    static double next;
+    if (g_lock < 0) {                                 // se perdio (reposo) y no se pudo rehacer
+        if (now_s() < next) return;
+        next = now_s() + 5;
+        if (lock_bind()) L("candado recuperado");
+        return;
+    }
+    const int c = accept(g_lock, NULL, NULL);
+    if (c >= 0) quit_clean("se cargo otra instancia del mod");
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED) return;
+    L("candado: error %d, lo rehago", errno);
+    close(g_lock);
+    g_lock = -1, next = 0;
+}
+
+static unsigned g_match_said;
 
 static int verify_build(void) {
     unsigned match = 0, readable = 0;
@@ -1368,30 +1675,43 @@ static int verify_build(void) {
         if (v == g_base + k_checks[i][1]) match++;
     }
     if (!readable) return -1;   // todavia no legible
-    L("version del juego: %u de %u comprobaciones coinciden con 01.002.001", match, (unsigned)NCHECKS);
+    if (match + 1 != g_match_said)
+        g_match_said = match + 1, L("version del juego: %u de %u comprobaciones coinciden con 01.002.001", match, (unsigned)NCHECKS);
     return match * 4 >= NCHECKS * 3;
 }
 
 int main(void) {
     g_t0 = now_s();
+    signal(SIGPIPE, SIG_IGN);      // el celular corta una conexion a la mitad: no morirse por eso
     mkdir(DIR_, 0777);
+    // Primero el candado: si hay otra instancia, su registro no se toca.
+    const int lock = take_lock();
+    if (!lock) {
+        notify("Radio surround ya estaba cargado y no responde: reinicia la consola para cambiarlo");
+        return 0;
+    }
     rename(LOG_, LOG_OLD);
     g_log = open(LOG_, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     L("radio-surround %s (estado v%u, imagen %u bytes)", BUILD, RS_VERSION, (unsigned)sizeof kIngame);
-    if (!take_lock()) {
-        L("ya hay otra instancia corriendo (puerto %d ocupado): salgo", LOCK_PORT);
-        notify("Radio surround ya estaba cargado");
-        return 0;
-    }
+    if (lock == 2) L("habia otra instancia cargada: le pedi que saliera");
     cfg_load();
     notify("Radio surround cargado: abri GTA VI y subite a un auto");
-    http_start();
+    srv_init(&g_srv, WEB_PORT);
+    web_announce(1);
 
+    const double loaded = now_s();
+    double alive = loaded + 600;
+    int seen = -1;
     for (;;) {
         g_phase = "esperando GTA VI";
         g_snap_ok = 0, g_veh = 0, g_sound = 0xFFFF, g_active = 0, g_on = 0;
+        g_block = 0;
         g_pid = find_game();
-        if (g_pid <= 0) { idle_s(2); continue; }
+        if (g_pid <= 0) {
+            if (now_s() >= alive) alive = now_s() + 600, L("sigo esperando GTA VI");
+            idle_s(2);
+            continue;
+        }
         g_phase = "cargando el juego";
         L("GTA VI encontrado: pid %d", (int)g_pid);
         uint32_t h = 0;
@@ -1399,47 +1719,60 @@ int main(void) {
         if (kernel_dynlib_handle(g_pid, "eboot.bin", &h) == 0) g_base = (uint64_t)kernel_dynlib_mapbase_addr(g_pid, h);
         if (!g_base) g_base = 0x400000;
         if (g_base != 0x400000) L("base del modulo %#lx (se esperaba 0x400000)", g_base);
+        if (g_pid != seen) {       // juego nuevo: puerto web nuevo, por si la consola durmio
+            seen = g_pid;
+            if (now_s() - loaded > 20) srv_open(&g_srv, "se abrio el juego"), web_announce(1);
+        }
 
         // esperar a que el juego cargue: firmas legibles y el mixer y el radio manager con valor
-        int ready = 0, refused = 0, mismatches = 0;
-        for (int tries = 0; tries < 600 && !ready; tries++) {
-            if (find_game() != g_pid) break;
-            int v = verify_build();
-            if (v == 0 && ++mismatches >= 15) { refused = 1; break; }   // 15 s seguidos: otra version
-            if (v != 0) mismatches = 0;
+        int ready = 0, mismatches = 0;
+        g_match_said = 0;
+        while (!ready && find_game() == g_pid) {
+            const int v = verify_build();
+            if (v == 0 && ++mismatches == 15) {   // 15 s seguidos: otra version. Se sigue mirando, sin tocar nada
+                notify("Radio surround: esta version de GTA VI no es la 01.002.001, no hago nada");
+                g_phase = "version de GTA VI no soportada";
+            }
+            if (v == 1) {
+                if (mismatches >= 15) g_phase = "cargando el juego";
+                mismatches = 0;
+            }
             uint64_t mixer = 0, mgr = 0, slot = 0;
             if (v == 1 && rd64(g_base + RVA_MIXER, &mixer) && mixer && rd64(g_base + RVA_RADIO_MGR, &mgr) && mgr &&
                 rd64(g_base + RVA_WP_VTABLE, &slot) && slot)
                 ready = 1;
-            else idle_s(1);
-        }
-        if (refused) {
-            notify("Radio surround: esta version de GTA VI no es la 01.002.001, no hago nada");
-            g_phase = "version de GTA VI no soportada";
-            while (find_game() == g_pid) idle_s(5);
-            continue;
+            else idle_s(mismatches >= 15 ? 10 : 1);
         }
         if (!ready) { idle_s(2); continue; }
 
         g_phase = "instalando";
         int r = 0;
-        for (int tries = 0; tries < 30 && r == 0 && find_game() == g_pid; tries++) {
+        for (int tries = 1; find_game() == g_pid; tries++) {   // sin rendirse mientras el juego viva
             r = install();
-            if (r == 0) idle_s(10);
+            if (r != 0) break;
+            if (tries == 10) {
+                g_phase = "instalando: no sale, sigo intentando (ver log)";
+                notify("Radio surround: todavia no pude instalarme en el juego, sigo intentando");
+            }
+            idle_s(tries < 10 ? 3 : tries < 60 ? 10 : 60);
         }
         if (r == 1) {
             notify("Radio surround instalado en el juego");
             g_phase = "instalado";
             watch();
-            L("el juego se cerro: espero a que lo abras de nuevo");
-            notify("Radio surround: el juego se cerro. Al abrirlo de nuevo, el mod se activa solo");
-        } else {
-            L("no se instalo (%d): espero a que se cierre el juego", r);
-            g_phase = r < 0 ? "reinicia el juego (hay otra version del mod adentro)" : "no se pudo instalar (ver log)";
+            g_wheel.on = 0;
+            if (find_game() == g_pid) L("deje de poder leer el juego, que sigue abierto: empiezo de nuevo");
+            else {
+                L("el juego se cerro: espero a que lo abras de nuevo");
+                notify("Radio surround: el juego se cerro. Al abrirlo de nuevo, el mod se activa solo");
+            }
+        } else if (r < 0) {
+            L("no se instalo: espero a que se cierre el juego");
+            g_phase = "reinicia el juego (hay otra version del mod adentro)";
             while (find_game() == g_pid) idle_s(5);
         }
         g_block = 0;
-        g_pid = -1;
+        idle_s(1);
     }
     return 0;
 }

@@ -35,8 +35,13 @@ static long long frame_pos;             /* frames generados por la "emisora" */
 static int old_calls;
 
 static int dc;                          /* 1 = senal constante (el peor caso para un clic) */
-static float sig_l(long long n) { if (dc) return 0.5f; return 0.5f * sinf(2.0f * 3.14159265f * 300.0f * (float)n / 48000.0f); }
-static float sig_r(long long n) { if (dc) return 0.3f; return 0.4f * sinf(2.0f * 3.14159265f * 500.0f * (float)n / 48000.0f); }
+static int bombo;                       /* 1 = un golpe grave cada 0,5 s; 2 = silencio */
+static float kick(long long n) {
+    const float t = (float)(n % 24000) / 48000.0f;
+    return bombo == 2 ? 0.0f : 0.6f * expf(-t * 18.0f) * sinf(2.0f * 3.14159265f * 55.0f * t);
+}
+static float sig_l(long long n) { if (bombo) return kick(n); if (dc) return 0.5f; return 0.5f * sinf(2.0f * 3.14159265f * 300.0f * (float)n / 48000.0f); }
+static float sig_r(long long n) { if (bombo) return kick(n); if (dc) return 0.3f; return 0.4f * sinf(2.0f * 3.14159265f * 500.0f * (float)n / 48000.0f); }
 
 static void set_wp(unsigned char *w, unsigned short sound, unsigned short n, unsigned short id0, unsigned short id1) {
     memset(w, 0, 0x100);
@@ -65,11 +70,13 @@ static rs_u64 fake_generate(rs_u64 a, rs_u64 b, rs_u64 c, rs_u64 d, rs_u64 e, rs
 /* ---- sceAudioOut falso ---- */
 static int thread_created;
 static void *(*thread_entry)(void *);
+static int vib_threads;
 static int fake_thread(rs_u64 *tid, const void *attr, void *(*entry)(void *), void *arg, const char *name) {
     (void)attr; (void)arg;
     *tid = 1;
     thread_entry = entry;
     thread_created++;
+    if (name && !strcmp(name, "rs_vib")) { thread_created--, thread_entry = 0, vib_threads++; return 0; }
     CHECK(name && strcmp(name, "rs_surround") == 0, "nombre del hilo");
     return 0;
 }
@@ -84,6 +91,7 @@ static float sent[MAXBLK][RS_GRAIN * RS_NCH];
 static int nsent, stop_after;
 static int extra_every;                 /* !=0: un tick extra cada N bloques (reloj del juego mas rapido) */
 static int skip_every;
+static int hueco;
 static int burst;                       /* !=0: los ticks llegan de a dos, cada dos bloques */                  /* !=0: un tick menos cada N bloques (mas lento) */
 static unsigned fill_min = 0xFFFFFFFFu, fill_max;
 static int fake_output(int h, const void *p) {
@@ -91,7 +99,12 @@ static int fake_output(int h, const void *p) {
     if (nsent < MAXBLK) memcpy(sent[nsent], p, sizeof sent[0]);
     nsent++;
     /* entre bloque y bloque el juego genera un tick de la radio */
-    if (burst) {
+    if (hueco) {                                  /* cada tanto el juego entrega un tick tarde */
+        static int debe;
+        if (nsent % hueco == 0) debe = 2;
+        else { for (; debe; debe--) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); }
+        if (nsent % hueco == 0) debe = 1;
+    } else if (burst) {
         if (nsent % 2 == 0) { hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); }
     } else if (!(skip_every && nsent % skip_every == 0)) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
     if (extra_every && nsent % extra_every == 0) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
@@ -104,6 +117,11 @@ static int fake_output(int h, const void *p) {
     return 256;
 }
 static int fake_close(int h) { (void)h; return 0; }
+
+static int vib_l, vib_s;
+static int fake_vib(int h, const unsigned char *p) { (void)h; vib_l = p[0], vib_s = p[1]; return 0; }
+static int fake_sleep(unsigned us) { (void)us; return 0; }
+int vib_hook(int handle, const unsigned char *motors);
 
 static void setup(rs_u32 mode) {
     memset(&st, 0, sizeof st);
@@ -353,6 +371,69 @@ int main(void) {
         float pc = 0, plfe = 0;
         for (int i = 0; i < 256; i++) pc = fmaxf(pc, fabsf(at(119, i, RS_C))), plfe = fmaxf(plfe, fabsf(at(119, i, RS_LFE)));
         CHECK(pc > 0.05f && plfe > 0.001f, "valor invalido %d: no volvio el sonido (C %.3f, LFE %.4f)", k, pc, plfe);
+    }
+
+    /* 13. margen automatico: con el buffer en 6 ms y ticks que llegan tarde, los cortes se terminan solos */
+    setup(RS_MODE_SUMAR);
+    st.chime_ms = 0, st.latency = 288, hueco = 50;
+    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    stop_after = 3000;
+    thread_entry(0);
+    {
+        const unsigned u0 = st.under, j0 = st.jitters;
+        CHECK(u0 > 0 && j0 > 0 && st.lat_extra > 0, "margen: faltantes %u, cortos %u, extra %u", u0, j0, st.lat_extra);
+        st.quit = 0, nsent = 0;
+        thread_entry(0);
+        CHECK(st.under == u0, "margen: siguieron los cortes (%u y despues %u)", u0, st.under - u0);
+        printf("margen automatico: %u cortes al principio, 0 despues; quedo en +%u frames\n", u0, st.lat_extra);
+        /* una pausa no cuenta como atraso */
+        const unsigned e0 = st.lat_extra;
+        hueco = 0;
+        for (int i = 0; i < 400; i++) rs_render();
+        for (int i = 0; i < 12; i++) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+        rs_render();
+        CHECK(st.under == u0 + 1 && st.lat_extra == e0 && st.playing, "margen: una pausa lo cambio (%u -> %u)", e0, st.lat_extra);
+    }
+
+    /* 14. vibracion: sigue a los golpes, calla en silencio y respeta la del juego */
+    setup(RS_MODE_SUMAR);
+    st.chime_ms = 0, st.vib_on = 1, st.vib_gain = 1.0f, st.pad_handle = 7, st.fn_usleep = (rs_u64)(uintptr_t)fake_sleep, bombo = 1, vib_threads = 0;
+    st.fn_vib = (rs_u64)(uintptr_t)fake_vib;
+    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    CHECK(vib_threads == 1 && st.vib_entry && st.vthr_flag == RS_THR_OK, "vibracion: %d hilos", vib_threads);
+    for (int i = 0; i < 4; i++) hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+    {
+        int golpes = 0, alto = 0, minimo = 255, maximo = 0;
+        for (int b = 0; b < 1875; b++) {            /* 10 s = 20 golpes */
+            rs_render();
+            hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0);
+            if (b < 375) continue;                  /* 2 s para tomar el nivel */
+            const int v = (int)st.rumble;
+            if (!alto && v > 150) alto = 1, golpes++;
+            if (alto && v < 60) alto = 0;
+            minimo = v < minimo ? v : minimo, maximo = v > maximo ? v : maximo;
+        }
+        CHECK(golpes >= 15 && golpes <= 17 && minimo == 0, "vibracion: %d golpes en 8 s (deberian ser 16), entre %d y %d", golpes, minimo, maximo);
+        printf("vibracion: %d golpes en 8 s, entre %d y %d\n", golpes, minimo, maximo);
+        st.running = 1, st.rumble = 120;
+        unsigned char suave[2] = {40, 9}, fuerte[2] = {250, 3};
+        vib_hook(7, suave);
+        CHECK(vib_l == 120 && vib_s == 9, "vibracion: con una suave del juego salio %d/%d", vib_l, vib_s);
+        vib_hook(7, fuerte);
+        CHECK(vib_l == 250 && vib_s == 3, "vibracion: con una fuerte del juego salio %d/%d", vib_l, vib_s);
+        vib_hook(8, suave);
+        CHECK(vib_l == 40, "vibracion: toco otro mando");
+        st.vib_on = 0;
+        vib_hook(7, suave);
+        CHECK(vib_l == 40, "vibracion: apagada y suma igual");
+        st.vib_on = 1, st.vib_gain = NAN, st.venv = NAN, st.vavg = INFINITY, st.vmax = NAN;
+        rs_render();
+        CHECK(st.rumble == 0, "vibracion: con valores invalidos da %u", st.rumble);
+        st.vib_gain = 1.0f, bombo = 2;
+        for (int b = 0; b < 400; b++) { hook((rs_u64)(uintptr_t)wp1, 0, 0, 0, 0, 0); rs_render(); }
+        CHECK(st.rumble == 0, "vibracion: en silencio da %u", st.rumble);
+        bombo = 0;
     }
 
     printf("%s (%d fallas)\n", fails ? "MAL" : "todo bien", fails);
