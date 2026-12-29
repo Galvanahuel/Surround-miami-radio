@@ -10,6 +10,10 @@
 #include "net/yt/log.hpp"
 
 #include "audio.h"
+#ifdef __PROSPERO__
+#include "heap.h"
+extern "C" void diag_step(const char *step); // diag.h, solo en la consola
+#endif
 
 #include <pthread.h>
 
@@ -45,6 +49,24 @@ unsigned g_wanted = 0;
 // el resultado
 ol_search_t g_state;
 std::vector<ol_item_t> g_items;
+
+// Deja en crash.txt y en log.txt por donde iba la busqueda y cuanta memoria usa.
+void trace(const char *step, bool memory)
+{
+#ifdef __PROSPERO__
+    diag_step(step);
+    if (memory)
+    {
+        std::size_t size, live, peak, misses;
+        heap_stats(&size, &live, &peak, &misses);
+        lg("memoria: %zu KB en uso, maximo %zu KB, bloque de %zu KB, %zu pedidos afuera", live / 1024, peak / 1024,
+           size / 1024, misses);
+    }
+#else
+    (void)step;
+    (void)memory;
+#endif
+}
 
 int stale(void *context)
 {
@@ -274,7 +296,9 @@ void *worker(void *)
         std::vector<ol_item_t> found;
         std::string error;
         bool direct = false;
+        trace(what == Q_LINK ? "abriendo un enlace o una lista" : "buscando en linea", true);
         const bool ok = run(what, text, &found, &direct, &error);
+        trace("bucle principal", true);
         http_set_cancel(nullptr);
 
         pthread_mutex_lock(&g_lock);

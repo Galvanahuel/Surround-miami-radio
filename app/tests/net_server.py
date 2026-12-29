@@ -88,6 +88,20 @@ def video_row(video, title, length="0:03"):
                               "ownerText": {"runs": [{"text": "Canal Ñandú"}]}, "lengthText": {"simpleText": length}}}
 
 
+def lockup_row(i):
+    """Una fila como las que manda YouTube en las listas desde fines de 2026."""
+    menu = [{"title": {"content": "Opción"}, "relleno": "x" * 100} for _ in range(90)]      # pesa como la de verdad
+    badge = {"thumbnailBadgeViewModel": {"text": "3:40", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"}}
+    parts = [[{"text": {"content": "Canal Ñandú"}}], [{"text": {"content": "1.1M views"}}, {"text": {"content": "6 years ago"}}]]
+    return {"lockupViewModel": {
+        "contentId": f"lista{i:06d}", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [badge]}}]}},
+        "metadata": {"lockupMetadataViewModel": {
+            "title": {"content": f"Tema {i}"},
+            "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": p} for p in parts]}}}},
+        "menu": menu}}
+
+
 def feed(rows, token=None):
     out = {"contents": rows}
     if token:
@@ -200,13 +214,17 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         client = request["context"]["client"]["clientName"]
         path = urlparse(self.path).path
-        if path == "/youtubei/v1/player":
+        if path.startswith("/youtubei/") and "prettyPrint=false" not in self.path:
+            self.answer({"error": {"code": 400, "message": "falta prettyPrint=false"}}, status=400)
+        elif path == "/youtubei/v1/player":
             self.answer(player(request["videoId"], client))
         elif path == "/youtubei/v1/search":
             self.answer(search(request))
         elif path == "/youtubei/v1/browse":
             if request.get("browseId") == "VLPLprueba12345":
                 self.answer(feed([video_row("corto______", "Uno"), video_row("corto2_____", "Dos")]))
+            elif request.get("browseId") == "VLPLL3kXj-prueba":
+                self.answer(feed([lockup_row(i) for i in range(100)], "sigue"))
             else:
                 self.answer({"error": {"code": 404, "message": "no existe"}}, status=404)
         else:

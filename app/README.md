@@ -198,6 +198,8 @@ Qué anda y qué no:
 Cómo está hecho: `src/net/` (C++ con libcurl) busca y descarga; `src/stream.c` decodifica
 en otro hilo y guarda hasta 12 s por adelantado; `src/audio.c` lee de ahí en vez de un
 archivo. `log.txt` cuenta cada paso (líneas `en linea`, `youtube`, `yt` y `radios`).
+La memoria sale de un bloque propio de 128 MB (`src/heap.c`); las líneas `memoria` dicen
+cuánto se usa antes y después de cada búsqueda. De una lista se cargan hasta 100 temas.
 
 ## Archivos de diagnóstico
 
@@ -324,7 +326,7 @@ del celular, y deja capturas (artefacto `capturas`).
 
 - `src/video.c` adapta código de ps5-native-app-boilerplate, `src/diag.c` porta el
   ejemplo crash-report de su versión en ProsperoStore y `src/compat_native.c` copia
-  código de OliSe Player, todos GPL-3.0-or-later. La plantilla además aporta el
+  código de OliSe Player, y `src/heap.c` adapta el de ProsperoLichess, todos GPL-3.0-or-later. La plantilla además aporta el
   arranque y `libc.prx` del `eboot.bin`. Por eso la app compilada queda bajo
   GPL-3.0-or-later.
 - `src/net/` queda bajo GPL-3.0-or-later (`src/net/LICENSE`). `yt/` es el cliente de

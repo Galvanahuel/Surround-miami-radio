@@ -45,7 +45,9 @@ constexpr const char *kBaseUrl = TEST_SERVER "/youtubei/v1/";
 #else
 constexpr const char *kBaseUrl = "https://www.youtube.com/youtubei/v1/";
 #endif
-constexpr const char *kApiKey = "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+// surround-test: without prettyPrint=false the answers come indented, and a
+// 100-song playlist grows from 1.3 MB to 4.9 MB.
+constexpr const char *kApiKey = "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false";
 constexpr const char *kTvClientName = "TVHTML5";
 // Mirrors yt-dlp master `_base.py`'s `tv` block: the Cobalt TVHTML5 version a
 // maintained client ships. A stale one answers 400/410, which drops the caller
@@ -1827,8 +1829,8 @@ struct InnerTube::Impl
     void log_line(const char *endpoint, const std::string &target, const Attempt &attempt,
                   std::size_t items) const
     {
-        log::line("innertube: %s %s client=%s status=%ld items=%zu", endpoint, target.c_str(),
-                  attempt.client->name, attempt.status, items);
+        log::line("innertube: %s %s client=%s status=%ld bytes=%zu items=%zu", endpoint,
+                  target.c_str(), attempt.client->name, attempt.status, attempt.body.size(), items);
     }
 
     // The text one attempt contributes to the accumulated error: the client

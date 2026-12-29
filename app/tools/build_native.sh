@@ -9,7 +9,8 @@
 # decodificadores libfaad, libvorbis, libogg y libopus), porque su
 # pkg-config agrega -lSce* que el enlazador de la plantilla no resuelve.
 # libcurl si va por PACBREW_PACKAGES, con src/net/console_curl.c y el envoltorio
-# de fcntl, como indica docs/CURL.md de la plantilla.
+# de fcntl, como indica docs/CURL.md de la plantilla. Los envoltorios de malloc y
+# compania son los de src/heap.c (el bloque de memoria propio de la app).
 #
 # Necesita Linux o WSL con clang-18, lld-18, ninja, python3, git, curl y wget
 # (la lista de la plantilla: README.md, "Prerequisites").
@@ -84,7 +85,7 @@ make -C "$work" app \
     APP_SCE_SYS=surround/sce_sys \
     APP_ASSETS= \
     PACBREW_PACKAGES=libcurl \
-    APP_WRAP_SYMBOLS=fcntl \
+    APP_WRAP_SYMBOLS="fcntl malloc calloc realloc free posix_memalign malloc_usable_size" \
     APP_STATIC_ARCHIVES=surround/libcxx.a \
     APP_INCLUDE_PATHS="surround/src surround/src/net" \
     PACBREW_INCLUDE_PATHS=include \
