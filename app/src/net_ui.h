@@ -264,8 +264,9 @@ static void nv_poll(void) {
         return;
     }
     toast(st.err);
-    /* Un video que no abre no corta la lista; una radio se queda con su error. */
-    if (st.item.kind == OL_YOUTUBE && more && ++nv_errs < 3) nv_start(nv_qpos + 1);
+    /* Un video que no abre no corta la lista; una radio se queda con su error, y
+     * si YouTube freno la conexion insistir con los demas lo empeora. */
+    if (st.item.kind == OL_YOUTUBE && more && strcmp(st.err, OL_BLOCKED) != 0 && ++nv_errs < 3) nv_start(nv_qpos + 1);
 }
 
 /* --------------------------------------------------------------- botones */

@@ -189,7 +189,9 @@ y no tiene contraseña: cualquiera conectado a esa red puede usarla.
 Qué anda y qué no:
 - **YouTube** no ofrece esto oficialmente: la app pide lo mismo que piden sus propias apps,
   sin cuenta. Si YouTube cambia algo puede dejar de andar hasta que se actualice. No abre
-  videos privados, con edad restringida ni de pago.
+  videos privados, con edad restringida ni de pago. A veces YouTube frena una conexión
+  ("confirmá que no sos un bot") y no da audio en ningún equipo de esa red sin cuenta: la
+  app lo avisa y deja de insistir. Las radios siguen andando.
 - **Radios:** MP3, AAC, Ogg Vorbis y Opus, por HTTP o HTTPS, y HLS (`.m3u8`). El
   catálogo es el público de radio-browser.info. Si una radio se corta, la app vuelve a
   conectarse.

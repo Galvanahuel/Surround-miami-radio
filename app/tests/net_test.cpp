@@ -267,6 +267,7 @@ void test_errors()
 {
     std::puts("7) errores claros");
     refused("video que no existe", make(OL_YOUTUBE, "inexistente"), "Video unavailable");
+    refused("YouTube frena la conexion", make(OL_YOUTUBE, "bloqueado__"), OL_BLOCKED);
     refused("video con firma", make(OL_YOUTUBE, "cifrado____"), "no dio un audio");
     refused("pagina web", make(OL_URL, at("/pagina")), "página web");
     refused("404", make(OL_URL, at("/no.mp3")), "404");

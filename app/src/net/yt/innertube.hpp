@@ -44,6 +44,9 @@ class InnerTube
     // vi-ytm: stop the player_variants walk at the first client that answers, starting with the client that answered
     // last time (the others were asked on every song and refused: 4 wasted requests a song). Off = every client.
     void set_first_answer(bool on);
+    // surround-test: whether the last player_variants() ended at the "confirm you're not a bot" gate. It is per network:
+    // the walk stops at the second client that answers it, instead of asking all of them.
+    bool blocked() const;
     // vi-ytm 2.1: asked before each client of player_variants; true = the song is no longer wanted
     void set_cancel(std::function<bool()> cancelled);
     bool playlist(const std::string &id, FeedPage *page, const std::string &continuation = {});

@@ -1678,6 +1678,7 @@ struct InnerTube::Impl
 
     std::string access_token;
     bool first_answer = false;
+    bool blocked = false; // surround-test: see blocked()
     std::string visitor_data;
     std::string client_name = kWebClientName;
     std::string client_version = kWebClientVersion;
@@ -1992,6 +1993,11 @@ void InnerTube::set_first_answer(bool on)
     impl_->first_answer = on;
 }
 
+bool InnerTube::blocked() const
+{
+    return impl_->blocked;
+}
+
 bool InnerTube::signed_in() const
 {
     return !impl_->access_token.empty();
@@ -2086,6 +2092,8 @@ bool InnerTube::player_variants(const std::string &video_id, std::vector<VideoIn
     std::string last_client;
     bool any = false;
     bool agree = true;
+    int gates = 0;
+    impl_->blocked = false;
 
     // vi-ytm: the client that answered last time goes first (first_answer mode)
     static std::atomic<int> preferred{-1};
@@ -2152,6 +2160,11 @@ bool InnerTube::player_variants(const std::string &video_id, std::vector<VideoIn
             agree = false;
         last_reason = reason;
         last_client = client.name;
+        if (reason.find("not a bot") != std::string::npos && ++gates == 2 && out->empty())
+        {
+            impl_->blocked = true;
+            break;
+        }
     }
 
     // Every client agreeing is one reason; otherwise the last one is named so

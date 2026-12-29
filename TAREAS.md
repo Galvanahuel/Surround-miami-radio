@@ -100,8 +100,9 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] Mod v5: confirmar que la musica no sube mientras el acompanante sigue hablando
 - [ ] Mod v5: poner la consola en reposo, volver y confirmar que el menu web abre
 - [ ] Arreglar playlists, hacen crashear al homebrew https://music.youtube.com/playlist?list=PLL3kXj-fubok&drli=1 no funciona, pero canciones únicas si https://music.youtube.com/watch?v=hgahgpDrIQQ&drli=1
-- [ ] App 0.8.1: abrir la playlist de YouTube Music y confirmar que carga los 100 temas sin crashear
-- [ ] App 0.8.1: si crashea, mandar crash.txt (o crash.prev.txt) y log.txt de /data/surround-test
+- [ ] App 0.8.2: ver v0.8.2 arriba en la pantalla, abrir la playlist de YouTube Music y confirmar que carga los 100 temas sin crashear
+- [ ] App 0.8.2: si crashea, avisar con la consola encendida (los registros se leen por la red)
+- [ ] Decidir si la app permite iniciar sesion en YouTube (codigo en el celular) para cuando frena la conexion
 
 ## Completadas
 

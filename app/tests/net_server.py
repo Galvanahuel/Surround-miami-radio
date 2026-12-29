@@ -75,6 +75,9 @@ def player(video, client):
                        fmt(251, "doblado.webm", client, isDrc=True, audioTrack={"id": "es-419.4"})])
     if video == "rechazado__":                      # los enlaces del primer cliente no andan
         return answer([fmt(251, "corto.webm", client, 0 if client == "ANDROID_VR" else 100)])
+    if video == "bloqueado__":                      # solo si insiste: dos clientes alcanzan para saberlo
+        reason = "Sign in to confirm you’re not a bot" if count("bloqueado") <= 2 else "insistio de mas"
+        return {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": reason}}
     if video == "en_vivo____":
         return answer([], hlsManifestUrl=BASE + "/vivo/maestra.m3u8")
     if video == "cifrado____":

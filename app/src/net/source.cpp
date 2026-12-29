@@ -131,7 +131,11 @@ bool RemoteFile::renew()
         std::vector<yt::VideoInfo> answers;
         std::string why;
         if (!tube.player_variants(video, &answers, &why))
+        {
+            if (tube.blocked())
+                return false;
             continue;
+        }
         for (const yt::VideoInfo &info : answers)
             for (const yt::Format &f : info.formats)
                 if (f.itag == itag && f.content_length == size && !f.ciphered && f.audio_track == track &&
@@ -414,6 +418,11 @@ io_t *open_youtube(const ol_item_t *item, const net_ctx_t *ctx, int *endless, st
         std::string why;
         if (!tube.player_variants(item->ref, &answers, &why))
         {
+            if (tube.blocked())
+            {
+                *error = OL_BLOCKED;
+                return nullptr;
+            }
             *error = "YouTube: " + (why.empty() ? std::string("no contestó") : why);
             continue;
         }
