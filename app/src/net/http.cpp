@@ -12,6 +12,8 @@
 #include "net/console_curl.h"
 #include "net/yt/http.hpp"
 
+#include "audio.h"
+
 #include <pthread.h>
 #include <strings.h>
 #include <time.h>
