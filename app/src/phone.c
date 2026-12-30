@@ -203,6 +203,32 @@ static int param_int(const char *q, const char *name) {
     return param(q, name, t, sizeof t) ? atoi(t) : 0;
 }
 
+/* Los registros, para leerlos desde la PC sin el mod cargado: solo estos, y si
+ * el archivo es grande, el final. */
+static char g_dir[96];
+
+void phone_logs(const char *dir) { snprintf(g_dir, sizeof g_dir, "%s", dir); }
+
+static int reply_log(int fd, const char *name) {
+    static const char *const names[] = { "log.txt", "log.prev.txt", "crash.txt", "crash.prev.txt", "system.txt" };
+    const long most = 512 * 1024;
+    int known = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) known |= !strcmp(name, names[i]);
+    if (!known || !g_dir[0]) return 0;
+    char path[160];
+    snprintf(path, sizeof path, "%s/%s", g_dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (size > most) size = most;
+    char *b = size >= 0 && fseek(f, -size, SEEK_END) == 0 ? malloc((size_t)size + 1) : NULL;
+    const size_t n = b ? fread(b, 1, (size_t)size, f) : 0;
+    fclose(f);
+    if (b) reply(fd, "200 OK", "text/plain", b, n);
+    free(b);
+    return b != NULL;
+}
+
 static void handle(int fd) {
     char r[4096];
     size_t n = 0;
@@ -228,6 +254,7 @@ static void handle(int fd) {
 
     if (!post && !strcmp(path, "/")) reply(fd, "200 OK", "text/html", PHONE_PAGE, sizeof PHONE_PAGE - 1);
     else if (!post && !strcmp(path, "/api")) reply_state(fd, (unsigned)param_int(q, "gen"));
+    else if (!post && !strncmp(path, "/registro/", 10) && reply_log(fd, path + 10)) return;
     else if (post && !strcmp(path, "/api") && ours) {
         static const char *const ops[] = { "", "buscar", "favoritos", "tocar", "favorito", "parar", "saltar", "volumen", "mezcla", "mando" };
         char op[24];

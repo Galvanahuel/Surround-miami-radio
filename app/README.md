@@ -191,8 +191,12 @@ Qué anda y qué no:
   sin cuenta. Si YouTube cambia algo puede dejar de andar hasta que se actualice. No abre
   videos privados, con edad restringida ni de pago. Cada canción se pide con una sesión de
   visitante anónima, como hacen ProsperoTube y otros: sin ella YouTube contesta "confirmá que
-  no sos un bot". Si la rechaza igual, la app pide otra sesión una vez, y si tampoco, lo avisa
-  y deja de insistir. Las radios siguen andando.
+  no sos un bot". Si la rechaza igual, la app pide otra sesión una vez.
+- **IPv6:** ese freno es por dirección de internet, y puede tocarle a la IPv4 de la casa y no
+  a la IPv6. La app le habla a YouTube por IPv6 si la consola tiene, y si por ahí no contesta
+  o la frena, prueba por IPv4. El audio se baja por donde se pidió el enlace, porque solo
+  sirve desde esa dirección. Si las dos están frenadas, lo avisa y deja de insistir. Las
+  radios siguen por IPv4, como siempre.
 - **Radios:** MP3, AAC, Ogg Vorbis y Opus, por HTTP o HTTPS, y HLS (`.m3u8`). El
   catálogo es el público de radio-browser.info. Si una radio se corta, la app vuelve a
   conectarse.
@@ -205,6 +209,10 @@ La memoria sale de un bloque propio de 128 MB (`src/heap.c`); las líneas `memor
 cuánto se usa antes y después de cada búsqueda. De una lista se cargan hasta 300 temas.
 
 ## Archivos de diagnóstico
+
+Con la app abierta se leen desde la PC, sin el mod: `http://IP-DE-LA-PS5:8090/registro/log.txt`
+(también `log.prev.txt`, `crash.txt`, `crash.prev.txt` y `system.txt`). Como la página del
+celular, cualquiera en la red de la casa puede verlos.
 
 Van a **`/data/surround-test/`** (si la app no puede escribir ahí, a su propio
 `/download0/surround-test`; la página Puerto muestra cuál usó). Para revisar un
@@ -335,7 +343,7 @@ del celular, y deja capturas (artefacto `capturas`).
 - `src/net/` queda bajo GPL-3.0-or-later (`src/net/LICENSE`). `yt/` es el cliente de
   YouTube de miami-ytradio (de youtube-tv, BlackBearReloaded), con los cambios anotados en
   cada archivo; `radio_*` e `icy_metadata.*` son de ProsperoRadio; `console_curl.*`, de
-  ps5-native-app-boilerplate. `third_party/yyjson/` es MIT (su `LICENSE`).
+  ps5-native-app-boilerplate, con la parte de IPv6 según ProsperoLight (GPL-3.0). `third_party/yyjson/` es MIT (su `LICENSE`).
 - libcurl (curl), OpenSSL (Apache-2.0), zlib, zstd y libpsl, enlazados desde los paquetes de
   pacbrew.
 - `third_party/dr_wav.h`, `dr_mp3.h`, `dr_flac.h` (mackron/dr_libs): dominio público

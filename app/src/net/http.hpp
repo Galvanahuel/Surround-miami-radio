@@ -18,6 +18,10 @@
 void http_set_cancel(const net_ctx_t *ctx);
 bool http_cancelled();
 
+// 4 o 6: la clase de direccion que pidio un enlace de audio de YouTube, que solo
+// se deja bajar desde esa misma. 0 = no es uno de esos.
+int http_link_family(const std::string &url);
+
 struct HttpOptions
 {
     std::vector<std::string> headers;

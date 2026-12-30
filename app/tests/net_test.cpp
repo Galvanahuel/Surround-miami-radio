@@ -4,7 +4,9 @@
 //
 //   net_test
 #include "net/hls.hpp"
+#include "net/http.hpp"
 #include "net/links.hpp"
+#include "net/yt/http.hpp"
 
 #include "audio.h"
 #include "decode.h"
@@ -16,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -36,6 +39,8 @@ extern "C" void lg(const char *format, ...)
     pthread_mutex_unlock(&lock);
     va_end(arguments);
 }
+
+extern std::atomic<int> test_ipv6; // stub_curl.cpp
 
 namespace
 {
@@ -264,6 +269,28 @@ void test_youtube()
           "un 5.1 que no se decodifica, y el mismo video sin 5.1");
 }
 
+void test_routes()
+{
+    std::puts("6b) YouTube por IPv6 y por IPv4");
+    const std::string video = "https://rr1---sn-x.googlevideo.com/videoplayback?expire=1&ip=";
+    check(http_link_family(video + "2001%3Adb8%3A%3A1&id=o-A") == 6 && http_link_family(video + "192.0.2.7&id=o-A") == 4 &&
+              http_link_family("https://manifest.googlevideo.com/api/manifest/hls_playlist/ip/2001:db8::1/id/x.0/a.m3u8") == 6 &&
+              http_link_family("https://manifest.googlevideo.com/api/manifest/hls_playlist/ip/192.0.2.7/id/a:b/a.m3u8") == 4 &&
+              http_link_family("https://radio.example/x?ip=2001%3Adb8%3A%3A1") == 0,
+          "el audio se baja por donde se pidio el enlace");
+    sound("frenada la IPv4", make(OL_YOUTUBE, "solo_ipv6__"), 2, 3);
+    sound("frenada la IPv6: sigue por IPv4", make(OL_YOUTUBE, "solo_ipv4__"), 2, 3);
+    sound("y vuelve a la IPv6", make(OL_YOUTUBE, "solo_ipv6__"), 2, 3);
+    yt::http::Request request;
+    request.url = TEST_ONLY4 "/json";
+    request.two_routes = true;
+    check(yt::http::perform(request).http_ok(), "si por IPv6 no hay nadie, contesta la IPv4");
+    test_ipv6 = 0;
+    sound("sin IPv6", make(OL_YOUTUBE, "solo_ipv4__"), 2, 3);
+    refused("sin IPv6 y con la IPv4 frenada", make(OL_YOUTUBE, "solo_ipv6__"), OL_BLOCKED);
+    test_ipv6 = 1;
+}
+
 void test_errors()
 {
     std::puts("7) errores claros");
@@ -417,6 +444,7 @@ int main()
     test_radios();
     test_hls();
     test_youtube();
+    test_routes();
     test_errors();
     test_search();
     test_stream();

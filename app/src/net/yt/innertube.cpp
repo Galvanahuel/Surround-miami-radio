@@ -44,7 +44,7 @@ namespace
 // ---- protocol constants ---------------------------------------------------------------------
 
 #ifdef TEST_SERVER // tests/net_test.cpp: un servidor de mentira en la misma PC
-constexpr const char *kBaseUrl = TEST_SERVER "/youtubei/v1/";
+constexpr const char *kBaseUrl = TEST_YOUTUBE "/youtubei/v1/";
 #else
 constexpr const char *kBaseUrl = "https://www.youtube.com/youtubei/v1/";
 #endif
@@ -2185,11 +2185,23 @@ bool InnerTube::playlist(const std::string &id, FeedPage *page, const std::strin
     return ok;
 }
 
+// surround-test: the same video over IPv6 and over IPv4 can get different
+// answers, because YouTube watches each address on its own.
 bool InnerTube::player_variants(const std::string &video_id, std::vector<VideoInfo> *out,
                                 std::string *error)
 {
     if (out == nullptr)
         return false;
+    if (walk_players(video_id, out, error))
+        return true;
+    if (!impl_->blocked || (impl_->cancelled && impl_->cancelled()) || !http::switch_route())
+        return false;
+    return walk_players(video_id, out, error);
+}
+
+bool InnerTube::walk_players(const std::string &video_id, std::vector<VideoInfo> *out,
+                             std::string *error)
+{
     out->clear();
     if (error != nullptr)
         error->clear();

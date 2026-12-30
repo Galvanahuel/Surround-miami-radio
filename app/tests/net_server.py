@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Internet de mentira para tests/net_test.cpp y tests/ui_test.c.
 
-Atiende solo en 127.0.0.1: archivos con rangos, descargas que se cortan, radios
+Atiende solo en 127.0.0.1 y ::1 (y en <puerto>+100 solo en 127.0.0.1): archivos con rangos, descargas que se cortan, radios
 con titulos ICY, HLS en vivo, el catalogo de radios y las respuestas de
 YouTube (con enlaces que vencen). Las pruebas no salen a internet.
 
@@ -53,11 +53,13 @@ def fmt(itag, name, client, limit=100, **more):
             "contentLength": str(size), "audioSampleRate": "48000", **more}
 
 
-def player(video, client, visitor):
+def player(video, client, visitor, six):
     bot = {"responseContext": {}, "playabilityStatus": {"status": "LOGIN_REQUIRED",
                                                         "reason": "Sign in to confirm you’re not a bot"}}
     if not visitor.startswith("sesion"):            # como YouTube en una red que vigila
         return bot
+    if video in ("solo_ipv6__", "solo_ipv4__") and six != (video == "solo_ipv6__"):
+        return bot                                  # el freno es por direccion
     if video == "gastada____":                      # la primera sesion que lo pide ya no sirve
         with lock:
             if uses.setdefault("gastada", visitor) == visitor:
@@ -70,7 +72,7 @@ def player(video, client, visitor):
 
     video_only = {"itag": 137, "url": BASE + "/no", "mimeType": 'video/mp4; codecs="avc1.640028"', "bitrate": 1,
                   "contentLength": "5", "height": 1080}
-    if video in ("corto______", "corto2_____", "gastada____"):
+    if video in ("corto______", "corto2_____", "gastada____", "solo_ipv6__", "solo_ipv4__"):
         return answer([video_only, fmt(251, "corto.webm", client)], "Tema " + video.strip("_"))
     if video == "largo______":                      # cada enlace sirve para dos pedazos
         return answer([fmt(251, "largo.webm", client, 2)])
@@ -84,8 +86,8 @@ def player(video, client, visitor):
                        fmt(251, "doblado.webm", client, isDrc=True, audioTrack={"id": "es-419.4"})])
     if video == "rechazado__":                      # los enlaces del primer cliente no andan
         return answer([fmt(251, "corto.webm", client, 0 if client == "VISIONOS" else 100)])
-    if video == "bloqueado__":                      # el primer cliente con dos sesiones y uno mas alcanzan
-        if count("bloqueado") > 3:
+    if video == "bloqueado__":                      # el primer cliente con dos sesiones y otro; y dos mas por el otro camino
+        if count("bloqueado") > 5:
             bot["playabilityStatus"]["reason"] = "insistio de mas"
         return bot
     if video == "en_vivo____":
@@ -239,7 +241,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/youtubei/") and "prettyPrint=false" not in self.path:
             self.answer({"error": {"code": 400, "message": "falta prettyPrint=false"}}, status=400)
         elif path == "/youtubei/v1/player":
-            self.answer(player(request["videoId"], client, request["context"]["client"].get("visitorData", "")))
+            self.answer(player(request["videoId"], client, request["context"]["client"].get("visitorData", ""),
+                               self.client_address[0] == "::1"))
         elif path == "/youtubei/v1/visitor_id":
             self.answer({"responseContext": {"visitorData": f"sesion{count('visitante')}"}})
         elif path == "/youtubei/v1/search":
@@ -315,4 +318,10 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, address)
 
 
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+
+for other in (Server6(("::1", PORT), Handler), Server(("127.0.0.1", PORT + 100), Handler)):
+    threading.Thread(target=other.serve_forever, daemon=True).start()
 Server(("127.0.0.1", PORT), Handler).serve_forever()

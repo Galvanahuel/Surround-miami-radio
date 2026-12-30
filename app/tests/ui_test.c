@@ -227,6 +227,8 @@ int main(int argc, char **argv) {
     puts("5) la pagina del celular");
     check(phone("GET", "/", HOST) == 200 && strstr(body, "<html") != NULL, "la pagina abre");
     check(phone("GET", "/", "Host: malo.example\r\n") == 403, "con un nombre ajeno, no");
+    check(phone("GET", "/registro/log.txt", HOST) == 200 && strstr(body, "celular: atendiendo") != NULL, "el registro se lee por la red");
+    check(phone("GET", "/registro/config.txt", HOST) == 404 && phone("GET", "/registro/../config.txt", HOST) == 404, "otros archivos, no");
     check(phone("POST", "/api?op=parar", HOST) == 404, "una accion sin la cabecera, no");
     check(phone("POST", "/api?op=cualquiera", OURS) == 400, "una accion que no existe, no");
     check(phone("POST", "/api?op=buscar&a=3&t=AR", OURS) == 200 && WAIT(!strcmp(nv_s.heading, "Radios de Argentina") && !nv_s.busy, 15) && nv_n == 2,

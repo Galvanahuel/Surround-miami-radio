@@ -47,12 +47,17 @@ struct Request
     std::string body;
     long timeout_s = 20;
     std::size_t max_bytes = 8u << 20;
+    bool two_routes = false; // surround-test: IPv6 first and IPv4 behind it, see switch_route()
 };
 
 // Defined by the platform backend. Sets CURLOPT_NOSIGNAL / CAINFO / SO_NBIO
 // on the console (console_curl_setup), then performs the request and follows
 // redirects.
 Response perform(const Request &request);
+
+// surround-test: the "not a bot" gate is per address. Moves the two_routes
+// requests from IPv6 to IPv4 or back; false when the console has no IPv6.
+bool switch_route();
 
 // Convenience wrappers over perform().
 Response get(const std::string &url, const std::vector<Header> &headers = {}, long timeout_s = 20);

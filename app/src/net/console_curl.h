@@ -40,6 +40,9 @@ extern "C"
     /* Sets SO_NBIO on a socket. 0 on success. */
     int console_curl_nonblocking(int socket);
 
+    /* surround-test: 1 when the console has a public IPv6 address and a way out. Sends nothing. */
+    int console_curl_has_ipv6(void);
+
     /* The console's certificate authorities as a PEM file OpenSSL reads, for
      * CURLOPT_CAINFO: /system/common/cert/CA_LIST.cer with filesystem access
      * (elevated), /<sandbox word>/common/cert/CA_LIST.cer in the sandbox.

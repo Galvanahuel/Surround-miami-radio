@@ -12,7 +12,8 @@ sources=(src/stream.c src/decode.c src/io.c src/net/third_party/yyjson/yyjson.c
          src/net/{http,links,hls,source,search,radio_playlist,radio_ts_aac,icy_metadata}.cpp
          src/net/yt/{types,http,innertube}.cpp tests/stub_curl.cpp)
 libs=(-lcurl -lfaad -lvorbisfile -lvorbis -logg -lopus -lm -lpthread)
-flags=(-g -O1 "-fsanitize=$check" -Wall -Wextra "-DTEST_SERVER=\"http://127.0.0.1:$port\"" -Isrc -Isrc/net)
+flags=(-g -O1 "-fsanitize=$check" -Wall -Wextra "-DTEST_SERVER=\"http://127.0.0.1:$port\""
+       "-DTEST_YOUTUBE=\"http://localhost:$port\"" "-DTEST_ONLY4=\"http://localhost:$((port + 100))\"" -Isrc -Isrc/net)
 if [[ $name == ui_test ]]; then
     read -ra sdl < <(sdl2-config --cflags)
     flags+=("${sdl[@]}")

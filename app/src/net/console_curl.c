@@ -9,6 +9,11 @@
  * PacBrew update brings new undefined symbols, the linker names them; a symbol
  * that links but resolves to libScePosixForWebKit is a null import at run time
  * and needs a definition here too.
+ *
+ * Changed for Surround Test (2026-12): IPv6, when it is asked for by name
+ * (CURL_IPRESOLVE_V6). The calls are the ones ProsperoLight #217 tried on
+ * hardware (GPL-3.0-or-later): sceNetResolverStartNtoa6, and a UDP connect to
+ * know whether there is a route.
  */
 
 #include "console_curl.h"
@@ -36,6 +41,8 @@ extern int sceNetPoolDestroy(int pool);
 extern int sceNetResolverCreate(const char *name, int pool, int flags);
 extern int sceNetResolverStartNtoa(int resolver, const char *hostname, struct in_addr *address,
                                    int timeout_us, int retries, int flags);
+extern int sceNetResolverStartNtoa6(int resolver, const char *hostname, void *address,
+                                    int timeout_us, int retries, int flags);
 extern int sceNetResolverDestroy(int resolver);
 extern const char *sceKernelGetFsSandboxRandomWord(void);
 
@@ -149,10 +156,33 @@ int __wrap_fcntl(int descriptor, int command, ...)
 
 /* ---- Name lookup --------------------------------------------------------------------------- */
 
-/* IPv4, one address per name, through sceNetResolver on the calling thread. */
-static int console_curl_lookup(const char *name, struct in_addr *address)
+int console_curl_has_ipv6(void)
 {
-    if (inet_pton(AF_INET, name, address) == 1)
+    const int probe = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (probe < 0)
+        return 0;
+    /* A UDP connect picks the route and the source address without sending. */
+    struct sockaddr_in6 to, from;
+    socklen_t length = sizeof(from);
+    memset(&to, 0, sizeof(to));
+    memset(&from, 0, sizeof(from));
+    to.sin6_len = sizeof(to);
+    to.sin6_family = AF_INET6;
+    to.sin6_port = htons(9);
+    to.sin6_addr.s6_addr[0] = 0x20;
+    to.sin6_addr.s6_addr[15] = 1;
+    const int routed = connect(probe, (struct sockaddr *)&to, sizeof(to)) == 0 &&
+                       getsockname(probe, (struct sockaddr *)&from, &length) == 0 &&
+                       (from.sin6_addr.s6_addr[0] & 0xe0) == 0x20; /* 2000::/3, public */
+    close(probe);
+    return routed;
+}
+
+/* One address per name, through sceNetResolver on the calling thread. `address`
+ * is an in_addr or an in6_addr, as the family says. */
+static int console_curl_lookup(const char *name, int family, void *address)
+{
+    if (inet_pton(family, name, address) == 1)
         return 0;
     const int pool = sceNetPoolCreate("console_curl_dns", 16 * 1024, 0);
     if (pool < 0)
@@ -161,20 +191,61 @@ static int console_curl_lookup(const char *name, struct in_addr *address)
     const int resolver = sceNetResolverCreate("console_curl_dns", pool, 0);
     if (resolver >= 0)
     {
-        /* 5 s per try, 2 retries. */
-        result =
-            sceNetResolverStartNtoa(resolver, name, address, 5000000, 2, 0) < 0 ? EAI_NONAME : 0;
+        /* 5 s per try, 2 retries. IPv6 has IPv4 behind it: it waits less. */
+        const int code = family == AF_INET6
+                             ? sceNetResolverStartNtoa6(resolver, name, address, 2000000, 1, 0)
+                             : sceNetResolverStartNtoa(resolver, name, address, 5000000, 2, 0);
+        result = code < 0 ? EAI_NONAME : 0;
         (void)sceNetResolverDestroy(resolver);
     }
     (void)sceNetPoolDestroy(pool);
     return result;
 }
 
+/* IPv6 only, for a request that asked for it. */
+static int console_curl_getaddrinfo6(const char *node, const char *service,
+                                     const struct addrinfo *hints, struct addrinfo **result)
+{
+    struct in6_addr address;
+    memset(&address, 0, sizeof(address));
+    if (node == NULL)
+        return EAI_NONAME;
+    if ((hints->ai_flags & AI_NUMERICHOST) != 0)
+    {
+        if (inet_pton(AF_INET6, node, &address) != 1)
+            return EAI_NONAME;
+    }
+    else
+    {
+        const int failed = console_curl_lookup(node, AF_INET6, &address);
+        if (failed != 0)
+            return failed;
+    }
+    struct addrinfo *entry = calloc(1, sizeof(struct addrinfo) + sizeof(struct sockaddr_in6));
+    if (entry == NULL)
+        return EAI_MEMORY;
+    struct sockaddr_in6 *in = (struct sockaddr_in6 *)(entry + 1);
+    in->sin6_len = sizeof(*in);
+    in->sin6_family = AF_INET6;
+    in->sin6_port = htons((uint16_t)(service != NULL ? atoi(service) : 0));
+    in->sin6_addr = address;
+    entry->ai_family = AF_INET6;
+    entry->ai_socktype = hints->ai_socktype != 0 ? hints->ai_socktype : SOCK_STREAM;
+    entry->ai_protocol = hints->ai_protocol;
+    entry->ai_addrlen = sizeof(*in);
+    entry->ai_addr = (struct sockaddr *)in;
+    *result = entry;
+    return 0;
+}
+
+/* AF_UNSPEC stays IPv4: the radios go where they always went. */
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
                 struct addrinfo **result)
 {
     *result = NULL;
     const int family = hints != NULL ? hints->ai_family : AF_UNSPEC;
+    if (family == AF_INET6)
+        return console_curl_getaddrinfo6(node, service, hints, result);
     if (family != AF_UNSPEC && family != AF_INET)
         return EAI_FAMILY;
 
@@ -189,7 +260,7 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
         }
         else
         {
-            const int failed = console_curl_lookup(node, &address);
+            const int failed = console_curl_lookup(node, AF_INET, &address);
             if (failed != 0)
                 return failed;
         }
@@ -251,11 +322,46 @@ struct hostent *gethostbyname(const char *name)
     return NULL; /* libcurl uses getaddrinfo */
 }
 
+/* libcurl gives up a connection whose address it cannot write down, so this one
+ * is ours for both families. IPv6 goes without the "::" shorthand. */
+const char *inet_ntop(int family, const void *address, char *text, socklen_t size)
+{
+    const unsigned char *b = address;
+    int n;
+    if (family == AF_INET)
+        n = snprintf(text, size, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    else if (family == AF_INET6)
+        n = snprintf(text, size, "%x:%x:%x:%x:%x:%x:%x:%x", b[0] << 8 | b[1], b[2] << 8 | b[3],
+                     b[4] << 8 | b[5], b[6] << 8 | b[7], b[8] << 8 | b[9], b[10] << 8 | b[11],
+                     b[12] << 8 | b[13], b[14] << 8 | b[15]);
+    else
+    {
+        errno = EAFNOSUPPORT;
+        return NULL;
+    }
+    if (n < 0 || (socklen_t)n >= size)
+    {
+        errno = ENOSPC;
+        return NULL;
+    }
+    return text;
+}
+
 /* Numeric only: enough for libcurl's record of the connected address. */
 int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, size_t host_size,
                 char *service, size_t service_size, int flags)
 {
     (void)flags;
+    if (address != NULL && address->sa_family == AF_INET6 && length >= sizeof(struct sockaddr_in6))
+    {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)address;
+        if (host != NULL && host_size != 0 &&
+            inet_ntop(AF_INET6, &in6->sin6_addr, host, (socklen_t)host_size) == NULL)
+            return EAI_FAIL;
+        if (service != NULL && service_size != 0)
+            snprintf(service, service_size, "%u", (unsigned)ntohs(in6->sin6_port));
+        return 0;
+    }
     if (address == NULL || address->sa_family != AF_INET || length < sizeof(struct sockaddr_in))
         return EAI_FAMILY;
     const struct sockaddr_in *in = (const struct sockaddr_in *)address;

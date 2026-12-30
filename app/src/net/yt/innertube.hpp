@@ -44,8 +44,8 @@ class InnerTube
     // vi-ytm: stop the player_variants walk at the first client that answers, starting with the client that answered
     // last time (the others were asked on every song and refused: 4 wasted requests a song). Off = every client.
     void set_first_answer(bool on);
-    // surround-test: whether the last player_variants() ended at the "confirm you're not a bot" gate. It is per network:
-    // the walk stops at the second client that answers it, instead of asking all of them.
+    // surround-test: whether the last player_variants() ended at the "confirm you're not a bot" gate. It is per address:
+    // the walk stops at the second client that answers it, and is done once more over the other route (IPv6 or IPv4).
     bool blocked() const;
     // vi-ytm 2.1: asked before each client of player_variants; true = the song is no longer wanted
     void set_cancel(std::function<bool()> cancelled);
@@ -68,6 +68,8 @@ class InnerTube
     const std::string &last_error() const;
 
   private:
+    bool walk_players(const std::string &video_id, std::vector<VideoInfo> *out, std::string *error);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

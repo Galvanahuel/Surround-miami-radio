@@ -16,6 +16,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include <atomic>
 #include <cstring>
 
 namespace
@@ -94,6 +95,24 @@ bool http_cancelled()
     return ctx != nullptr && ctx->cancelled != nullptr && ctx->cancelled(ctx->ctx) != 0;
 }
 
+int http_link_family(const std::string &url)
+{
+    if (url.find(".googlevideo.com/") == std::string::npos)
+        return 0;
+    for (const char *mark : {"?ip=", "&ip=", "/ip/"})
+    {
+        const std::size_t at = url.find(mark);
+        if (at == std::string::npos)
+            continue;
+        const std::string ip = url.substr(at + 4, url.find_first_of("&/", at + 4) - (at + 4));
+        if (ip.find(':') != std::string::npos || ip.find("%3A") != std::string::npos ||
+            ip.find("%3a") != std::string::npos)
+            return 6;
+        return ip.find('.') != std::string::npos ? 4 : 0;
+    }
+    return 0;
+}
+
 // ---- HttpStream -------------------------------------------------------------
 
 HttpStream::~HttpStream()
@@ -140,6 +159,9 @@ bool HttpStream::open(const std::string &url, const HttpOptions &options)
         if (curl_slist *longer = curl_slist_append(list_, line.c_str()))
             list_ = longer;
     curl_easy_setopt(easy_, CURLOPT_URL, url.c_str());
+    if (const int family = http_link_family(url))
+        curl_easy_setopt(easy_, CURLOPT_IPRESOLVE,
+                         static_cast<long>(family == 6 ? CURL_IPRESOLVE_V6 : CURL_IPRESOLVE_V4));
     curl_easy_setopt(easy_, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
     curl_easy_setopt(easy_, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(easy_, CURLOPT_MAXREDIRS, 8L);
@@ -359,11 +381,14 @@ int on_progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     return http_cancelled() ? 1 : 0;
 }
-} // namespace
 
-yt::http::Response yt::http::perform(const Request &request)
+// Por donde se le habla a YouTube: 6 o 4. El freno "confirm you're not a bot" es
+// por direccion, y el 29/12/2026 la IPv4 de la casa estaba frenada y la IPv6 no.
+std::atomic<int> g_route{6};
+
+yt::http::Response transfer(const yt::http::Request &request, long resolve)
 {
-    Response response;
+    yt::http::Response response;
     CURL *easy = curl_easy_init();
     if (easy == nullptr)
     {
@@ -373,7 +398,7 @@ yt::http::Response yt::http::perform(const Request &request)
     console_curl_setup(easy);
     Sink sink{&response.body, request.max_bytes};
     curl_slist *headers = nullptr;
-    for (const Header &header : request.headers)
+    for (const yt::http::Header &header : request.headers)
         if (curl_slist *longer = curl_slist_append(headers, (header.name + ": " + header.value).c_str()))
             headers = longer;
     const long timeout = request.timeout_s > 0 ? request.timeout_s : 20L;
@@ -389,7 +414,9 @@ yt::http::Response yt::http::perform(const Request &request)
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT, timeout);
-    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, timeout);
+    // Con la IPv6 rota no se espera todo el plazo: atras esta la IPv4.
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, resolve == CURL_IPRESOLVE_V6 && timeout > 4 ? 4L : timeout);
+    curl_easy_setopt(easy, CURLOPT_IPRESOLVE, resolve);
     curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_write);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, &sink);
@@ -409,5 +436,44 @@ yt::http::Response yt::http::perform(const Request &request)
         response.error = describe(code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(easy);
+    return response;
+}
+
+// Una linea en el registro cada vez que cambia el camino.
+void note_route(int family)
+{
+    static std::atomic<int> last{0};
+    if (last.exchange(family) != family)
+        lg("red: YouTube contesta por IPv%d", family);
+}
+} // namespace
+
+bool yt::http::switch_route()
+{
+    if (!console_curl_has_ipv6())
+        return false;
+    const int route = g_route.load() == 6 ? 4 : 6;
+    g_route.store(route);
+    lg("red: YouTube, ahora por IPv%d", route);
+    return true;
+}
+
+yt::http::Response yt::http::perform(const Request &request)
+{
+    if (!request.two_routes)
+        return transfer(request, CURL_IPRESOLVE_WHATEVER);
+    if (g_route.load() == 6 && console_curl_has_ipv6())
+    {
+        Response response = transfer(request, CURL_IPRESOLVE_V6);
+        if (response.status != 0)
+            note_route(6);
+        if (response.status != 0 || response.error.empty() || http_cancelled())
+            return response;
+        lg("red: YouTube por IPv6: %s; sigo por IPv4", response.error.c_str());
+        g_route.store(4);
+    }
+    Response response = transfer(request, CURL_IPRESOLVE_V4);
+    if (response.status != 0)
+        note_route(4);
     return response;
 }

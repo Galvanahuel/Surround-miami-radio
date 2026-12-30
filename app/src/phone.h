@@ -25,6 +25,7 @@ typedef struct {
     const unsigned char *fav;       /* fav[i] = 1 si esta en favoritos */
 } phone_list_t;
 
+void phone_logs(const char *dir);           /* antes de phone_start: la carpeta de /registro/log.txt */
 int  phone_start(void);                     /* 0 = atendiendo */
 void phone_address(char *out, size_t n);    /* "http://192.168.1.50:8090", o "" */
 void phone_publish(const phone_list_t *l);  /* copia la lista que se ve */

@@ -453,5 +453,6 @@ static void nv_init(void) {
     nv_publish();
     net_start();
     st_start();
+    phone_logs(g_data_dir);
     if (phone_start() == 0) phone_address(nv_phone, sizeof nv_phone);
 }

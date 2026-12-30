@@ -29,6 +29,7 @@ Response post_json(const std::string &url, const std::vector<Header> &headers,
     request.url = url;
     request.headers = headers;
     request.body = body;
+    request.two_routes = true; // surround-test: only InnerTube posts
     request.timeout_s = timeout_s;
     return perform(request);
 }
