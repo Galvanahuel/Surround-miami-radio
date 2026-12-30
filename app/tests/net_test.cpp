@@ -281,6 +281,7 @@ void test_routes()
     sound("frenada la IPv4", make(OL_YOUTUBE, "solo_ipv6__"), 2, 3);
     sound("frenada la IPv6: sigue por IPv4", make(OL_YOUTUBE, "solo_ipv4__"), 2, 3);
     sound("y vuelve a la IPv6", make(OL_YOUTUBE, "solo_ipv6__"), 2, 3);
+    http_set_cancel(nullptr); // el de play() ya no existe
     yt::http::Request request;
     request.url = TEST_ONLY4 "/json";
     request.two_routes = true;
