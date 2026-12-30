@@ -151,6 +151,8 @@ struct FeedPage
     // Channels the same response carried (search only, in encounter order).
     std::vector<ChannelItem> channels;
     std::string continuation; // empty = no further page
+    // surround-test: the token next to the songs of a playlist; InnerTube::playlist() uses it.
+    std::string playlist_continuation;
     std::string error;
     bool ok() const
     {

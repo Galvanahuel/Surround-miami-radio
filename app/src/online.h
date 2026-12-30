@@ -49,7 +49,7 @@ void net_start(void);        /* una sola vez, antes que nada de esto */
 /* ---------------------------------------------------- busquedas (net/) */
 
 enum { Q_YOUTUBE, Q_RADIO_NAME, Q_RADIO_TAG, Q_RADIO_COUNTRY, Q_RADIO_TOP, Q_LINK };
-#define OL_MAX_RESULTS 100
+#define OL_MAX_RESULTS 300
 
 /* YouTube no le da audio a esta conexion por ahora. Es el error de st_status_t:
  * con los otros temas de la lista pasaria lo mismo, asi que no se prueban. */

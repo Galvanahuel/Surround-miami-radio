@@ -53,7 +53,16 @@ def fmt(itag, name, client, limit=100, **more):
             "contentLength": str(size), "audioSampleRate": "48000", **more}
 
 
-def player(video, client):
+def player(video, client, visitor):
+    bot = {"responseContext": {}, "playabilityStatus": {"status": "LOGIN_REQUIRED",
+                                                        "reason": "Sign in to confirm you’re not a bot"}}
+    if not visitor.startswith("sesion"):            # como YouTube en una red que vigila
+        return bot
+    if video == "gastada____":                      # la primera sesion que lo pide ya no sirve
+        with lock:
+            if uses.setdefault("gastada", visitor) == visitor:
+                return bot
+
     def answer(formats, title="Video de prueba", **streaming):
         return {"responseContext": {"visitorData": "prueba"}, "playabilityStatus": {"status": "OK"},
                 "videoDetails": {"videoId": video, "title": title, "author": "Canal", "lengthSeconds": "3"},
@@ -61,7 +70,7 @@ def player(video, client):
 
     video_only = {"itag": 137, "url": BASE + "/no", "mimeType": 'video/mp4; codecs="avc1.640028"', "bitrate": 1,
                   "contentLength": "5", "height": 1080}
-    if video in ("corto______", "corto2_____"):
+    if video in ("corto______", "corto2_____", "gastada____"):
         return answer([video_only, fmt(251, "corto.webm", client)], "Tema " + video.strip("_"))
     if video == "largo______":                      # cada enlace sirve para dos pedazos
         return answer([fmt(251, "largo.webm", client, 2)])
@@ -74,10 +83,11 @@ def player(video, client):
                        fmt(251, "corto.webm", client, audioTrack={"id": "es-419.4", "audioIsDefault": False}),
                        fmt(251, "doblado.webm", client, isDrc=True, audioTrack={"id": "es-419.4"})])
     if video == "rechazado__":                      # los enlaces del primer cliente no andan
-        return answer([fmt(251, "corto.webm", client, 0 if client == "ANDROID_VR" else 100)])
-    if video == "bloqueado__":                      # solo si insiste: dos clientes alcanzan para saberlo
-        reason = "Sign in to confirm you’re not a bot" if count("bloqueado") <= 2 else "insistio de mas"
-        return {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": reason}}
+        return answer([fmt(251, "corto.webm", client, 0 if client == "VISIONOS" else 100)])
+    if video == "bloqueado__":                      # el primer cliente con dos sesiones y uno mas alcanzan
+        if count("bloqueado") > 3:
+            bot["playabilityStatus"]["reason"] = "insistio de mas"
+        return bot
     if video == "en_vivo____":
         return answer([], hlsManifestUrl=BASE + "/vivo/maestra.m3u8")
     if video == "cifrado____":
@@ -103,6 +113,15 @@ def lockup_row(i):
             "title": {"content": f"Tema {i}"},
             "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": p} for p in parts]}}}},
         "menu": menu}}
+
+
+def playlist_page(first, last, token=None):
+    """Una pagina de una lista: la marca de la que sigue va al lado de los temas, y otra, al final, trae listas sugeridas."""
+    def more(name):
+        return {"continuationItemViewModel": {"continuationCommand": {
+            "innertubeCommand": {"continuationCommand": {"token": name, "request": "CONTINUATION_REQUEST_TYPE_BROWSE"}}}}}
+    rows = [lockup_row(i) for i in range(first, last)] + ([more(token)] if token else [])
+    return {"contents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": rows}}, more("sugeridas")]}}}
 
 
 def feed(rows, token=None):
@@ -220,14 +239,20 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/youtubei/") and "prettyPrint=false" not in self.path:
             self.answer({"error": {"code": 400, "message": "falta prettyPrint=false"}}, status=400)
         elif path == "/youtubei/v1/player":
-            self.answer(player(request["videoId"], client))
+            self.answer(player(request["videoId"], client, request["context"]["client"].get("visitorData", "")))
+        elif path == "/youtubei/v1/visitor_id":
+            self.answer({"responseContext": {"visitorData": f"sesion{count('visitante')}"}})
         elif path == "/youtubei/v1/search":
             self.answer(search(request))
         elif path == "/youtubei/v1/browse":
             if request.get("browseId") == "VLPLprueba12345":
                 self.answer(feed([video_row("corto______", "Uno"), video_row("corto2_____", "Dos")]))
             elif request.get("browseId") == "VLPLL3kXj-prueba":
-                self.answer(feed([lockup_row(i) for i in range(100)], "sigue"))
+                self.answer(playlist_page(0, 100, "sigue"))
+            elif request.get("continuation") == "sigue":
+                self.answer(playlist_page(100, 123))
+            elif request.get("continuation") == "sugeridas":
+                self.answer(feed([video_row("sugerido___", "No es de la lista")]))
             else:
                 self.answer({"error": {"code": 404, "message": "no existe"}}, status=404)
         else:

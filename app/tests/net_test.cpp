@@ -258,6 +258,7 @@ void test_youtube()
     sound("prefiere el 5.1", make(OL_YOUTUBE, "envolvente_"), 6, 45);
     sound("video doblado: el idioma original", make(OL_YOUTUBE, "doblado____"), 2, 3);
     sound("enlaces rechazados: prueba con otro cliente", make(OL_YOUTUBE, "rechazado__"), 2, 3);
+    sound("la sesion de visitante gastada se cambia por otra", make(OL_YOUTUBE, "gastada____"), 2, 3);
     sound("en vivo", make(OL_YOUTUBE, "en_vivo____"), 2, 8, 8, 1);
     check(play(make(OL_YOUTUBE, "roto51_____")).ch == 0 && play(make(OL_YOUTUBE, "roto51_____"), 100, 1).ch == 2,
           "un 5.1 que no se decodifica, y el mismo video sin 5.1");
@@ -315,9 +316,9 @@ void test_search()
     s = search(Q_LINK, "https://www.youtube.com/playlist?list=PLprueba12345", &r);
     check(s.n == 2 && !s.direct, "enlace a una lista de YouTube");
     s = search(Q_LINK, "https://music.youtube.com/playlist?list=PLL3kXj-prueba&drli=1", &r);
-    check(s.n == 100 && !s.direct && !std::strcmp(r[0].ref, "lista000000") && !std::strcmp(r[99].title, "Tema 99") &&
+    check(s.n == 123 && !s.direct && !std::strcmp(r[0].ref, "lista000000") && !std::strcmp(r[122].title, "Tema 122") &&
               !std::strcmp(r[0].sub, "Canal Ñandú") && r[0].len_s == 220,
-          "lista de YouTube Music de 100 temas, con el formato nuevo");
+          "lista de YouTube Music de 123 temas en dos paginas, sin las sugeridas");
     s = search(Q_LINK, "cualquier cosa", &r);
     check(s.n == 0 && s.err[0] != 0, std::string("no es un enlace: \"") + s.err + "\"");
 }

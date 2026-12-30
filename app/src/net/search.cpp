@@ -146,6 +146,8 @@ void add_videos(const yt::FeedPage &page, std::set<std::string> *seen, std::vect
     }
 }
 
+constexpr int kMaxRadios = 100; // las mas escuchadas alcanzan
+
 bool radios(const std::string &filter, std::vector<ol_item_t> *out, std::string *error)
 {
     // "all" reparte entre los servidores del catalogo; los otros, por si falla.
@@ -161,7 +163,7 @@ bool radios(const std::string &filter, std::vector<ol_item_t> *out, std::string 
             return false;
         yt::http::Request request;
         request.url = std::string(host) + "/json/stations/search?limit=" +
-                      std::to_string(OL_MAX_RESULTS) + "&hidebroken=true&order=clickcount&reverse=true" + filter;
+                      std::to_string(kMaxRadios) + "&hidebroken=true&order=clickcount&reverse=true" + filter;
         request.headers = {{"User-Agent", "HomebrewRadio/1.0"}};
         request.timeout_s = 12;
         const yt::http::Response response = yt::http::perform(request);

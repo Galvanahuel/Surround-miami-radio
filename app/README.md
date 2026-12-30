@@ -189,9 +189,10 @@ y no tiene contraseña: cualquiera conectado a esa red puede usarla.
 Qué anda y qué no:
 - **YouTube** no ofrece esto oficialmente: la app pide lo mismo que piden sus propias apps,
   sin cuenta. Si YouTube cambia algo puede dejar de andar hasta que se actualice. No abre
-  videos privados, con edad restringida ni de pago. A veces YouTube frena una conexión
-  ("confirmá que no sos un bot") y no da audio en ningún equipo de esa red sin cuenta: la
-  app lo avisa y deja de insistir. Las radios siguen andando.
+  videos privados, con edad restringida ni de pago. Cada canción se pide con una sesión de
+  visitante anónima, como hacen ProsperoTube y otros: sin ella YouTube contesta "confirmá que
+  no sos un bot". Si la rechaza igual, la app pide otra sesión una vez, y si tampoco, lo avisa
+  y deja de insistir. Las radios siguen andando.
 - **Radios:** MP3, AAC, Ogg Vorbis y Opus, por HTTP o HTTPS, y HLS (`.m3u8`). El
   catálogo es el público de radio-browser.info. Si una radio se corta, la app vuelve a
   conectarse.
@@ -201,7 +202,7 @@ Cómo está hecho: `src/net/` (C++ con libcurl) busca y descarga; `src/stream.c`
 en otro hilo y guarda hasta 12 s por adelantado; `src/audio.c` lee de ahí en vez de un
 archivo. `log.txt` cuenta cada paso (líneas `en linea`, `youtube`, `yt` y `radios`).
 La memoria sale de un bloque propio de 128 MB (`src/heap.c`); las líneas `memoria` dicen
-cuánto se usa antes y después de cada búsqueda. De una lista se cargan hasta 100 temas.
+cuánto se usa antes y después de cada búsqueda. De una lista se cargan hasta 300 temas.
 
 ## Archivos de diagnóstico
 

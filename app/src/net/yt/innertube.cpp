@@ -24,10 +24,13 @@
 
 #include "third_party/yyjson/yyjson.h"
 
+#include <pthread.h>
+
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -91,17 +94,18 @@ constexpr Client kTvClient = {kTvClientName, kTvClientVersion,
                               false,         true};
 // /player walks the clients yt-dlp master ships for the SABR era, in the order
 // that answers first: VISIONOS (cookie-less, PO-token-less, still hands out
-// per-format URLs), then the two TV shells that take the Bearer token, then
+// per-format URLs; surround-test: first for real, it was second to ANDROID_VR,
+// which on 2026-12-29 answered "ok" with no URL at all), then the two TV shells that take the Bearer token, then
 // WEB. Every context.client repeats the HTTP User-Agent; no client sends
 // thirdParty.embedUrl. ANDROID_VR and IOS are gone: the first 403s every format
 // since 2026-08-17 (yt-dlp issue #17348), the second needs a player PO token.
 constexpr Client kPlayerClients[] = {
-    {"ANDROID_VR", "1.71.26", "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-     "\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,\"osName\":\"Android\",\"osVersion\":\"12L\"", true, false},
     {"VISIONOS", "1.02", kVisionOsUserAgent,
      "\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\","
      "\"osVersion\":\"26.5.23O471\"",
      true, false},
+    {"ANDROID_VR", "1.71.26", "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+     "\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,\"osName\":\"Android\",\"osVersion\":\"12L\"", true, false},
     {kTvClientName, "5.20260707", kSamsungUserAgent,
      "\"deviceMake\":\"Samsung\",\"deviceModel\":\"UKS9800\",\"osName\":\"Tizen\","
      "\"osVersion\":\"2.4.0\"",
@@ -109,6 +113,34 @@ constexpr Client kPlayerClients[] = {
     {kTvClientName, kTvClientVersion, kTvUserAgent, nullptr, true, true},
     {kWebClientName, kWebClientVersion, kTvUserAgent, nullptr, false, false},
 };
+
+// surround-test: the visitor session, shared by every InnerTube of the process.
+// A song is opened with a new InnerTube, and a player request without
+// visitorData gets "confirm you're not a bot" on a network YouTube watches: the
+// same request with it plays (2026-12-29, 7 songs of 7 against 0 of 7). It is
+// what ProsperoTube does too: one guest session, asked for up front.
+constexpr const std::time_t kVisitorLife = 6 * 3600;
+pthread_mutex_t g_visitor_lock = PTHREAD_MUTEX_INITIALIZER;
+std::string g_visitor;
+std::time_t g_visitor_at = 0;
+
+std::string shared_visitor()
+{
+    pthread_mutex_lock(&g_visitor_lock);
+    const std::time_t age = std::time(nullptr) - g_visitor_at;
+    std::string out = age >= 0 && age < kVisitorLife ? g_visitor : std::string();
+    pthread_mutex_unlock(&g_visitor_lock);
+    return out;
+}
+
+void share_visitor(const std::string &value)
+{
+    pthread_mutex_lock(&g_visitor_lock);
+    g_visitor = value;
+    g_visitor_at = std::time(nullptr);
+    pthread_mutex_unlock(&g_visitor_lock);
+}
+
 // YouTube answers a consent dialog instead of a feed in the EU until the
 // visitor answers it. This is the "reject" answer yt-dlp and friends send;
 // with it the dialog is gone (verified against the live service).
@@ -798,6 +830,62 @@ void walk_feed(yyjson_val *value, FeedPage *page, std::string *continuation)
     }
 }
 
+// surround-test: the first continuation token under a value.
+std::string first_token(yyjson_val *value)
+{
+    std::string token;
+    if (yyjson_is_obj(value))
+    {
+        token = string_field(yyjson_obj_get(value, "continuationCommand"), "token");
+        yyjson_obj_iter iter;
+        yyjson_obj_iter_init(value, &iter);
+        yyjson_val *key = nullptr;
+        while (token.empty() && (key = yyjson_obj_iter_next(&iter)) != nullptr)
+            token = first_token(yyjson_obj_iter_get_val(key));
+    }
+    else if (yyjson_is_arr(value))
+    {
+        for (std::size_t i = 0; token.empty() && i < yyjson_arr_size(value); ++i)
+            token = first_token(yyjson_arr_get(value, i));
+    }
+    return token;
+}
+
+// surround-test: the token that brings the rest of a playlist. It is the last
+// entry of the very array that holds the songs; the page has another one, for
+// the suggested playlists, and walk_feed() ends up with that one.
+std::string playlist_token(yyjson_val *value)
+{
+    std::string token;
+    if (yyjson_is_arr(value))
+    {
+        bool songs = false;
+        for (std::size_t i = 0; i < yyjson_arr_size(value); ++i)
+        {
+            yyjson_val *row = yyjson_arr_get(value, i);
+            songs = songs || yyjson_obj_get(row, "lockupViewModel") != nullptr ||
+                    yyjson_obj_get(row, "playlistVideoRenderer") != nullptr ||
+                    yyjson_obj_get(row, "videoRenderer") != nullptr;
+            yyjson_val *more = yyjson_obj_get(row, "continuationItemViewModel");
+            if (more == nullptr)
+                more = yyjson_obj_get(row, "continuationItemRenderer");
+            if (songs && more != nullptr)
+                return first_token(more);
+        }
+        for (std::size_t i = 0; token.empty() && i < yyjson_arr_size(value); ++i)
+            token = playlist_token(yyjson_arr_get(value, i));
+    }
+    else if (yyjson_is_obj(value))
+    {
+        yyjson_obj_iter iter;
+        yyjson_obj_iter_init(value, &iter);
+        yyjson_val *key = nullptr;
+        while (token.empty() && (key = yyjson_obj_iter_next(&iter)) != nullptr)
+            token = playlist_token(yyjson_obj_iter_get_val(key));
+    }
+    return token;
+}
+
 // ---- the channel-page readers ---------------------------------------------------------------
 
 // The first object under `key`, ad subtrees skipped. A channel header hides
@@ -1307,6 +1395,7 @@ bool parse_feed_page(std::string_view json, FeedPage *page)
     page->items.clear();
     page->channels.clear();
     page->continuation.clear();
+    page->playlist_continuation.clear();
     page->error.clear();
     if (json.empty())
     {
@@ -1331,6 +1420,7 @@ bool parse_feed_page(std::string_view json, FeedPage *page)
 
     std::string continuation;
     walk_feed(root, page, &continuation);
+    page->playlist_continuation = playlist_token(root);
 
     // An empty page carrying an error is an error; an empty page without one
     // is the end of the feed.
@@ -1763,9 +1853,10 @@ struct InnerTube::Impl
         return out;
     }
 
+    // surround-test: a session in use is kept, so an answer is read only when there is none.
     void remember_visitor(const std::string &body)
     {
-        if (body.empty())
+        if (body.empty() || !visitor_data.empty())
             return;
         yyjson_doc *doc = yyjson_read(body.data(), body.size(), 0);
         if (doc == nullptr)
@@ -1777,9 +1868,31 @@ struct InnerTube::Impl
         {
             const char *text = yyjson_get_str(visitor);
             if (text != nullptr && *text != '\0')
+            {
                 visitor_data = text;
+                share_visitor(visitor_data);
+            }
         }
         yyjson_doc_free(doc);
+    }
+
+    // surround-test: a visitor session before asking for a song. The answer is
+    // a few hundred bytes and post_once() keeps the session it brings.
+    void ensure_visitor()
+    {
+        if (visitor_data.empty())
+            visitor_data = shared_visitor();
+        if (!visitor_data.empty())
+            return;
+        post_once("visitor_id", std::string(), kWebClient, /*signed_out=*/true);
+        log::line("visitor: %s", visitor_data.empty() ? "no session" : "new session");
+    }
+
+    // The session was refused: the next ensure_visitor() asks for another.
+    void drop_visitor()
+    {
+        visitor_data.clear();
+        share_visitor(std::string());
     }
 
     // One POST with one client; it never retries. The returned attempt and
@@ -2067,6 +2180,7 @@ bool InnerTube::playlist(const std::string &id, FeedPage *page, const std::strin
     *page = FeedPage{};
     const std::string extra = continuation.empty() ? field_string("browseId", "VL" + id) : field_string("continuation", continuation);
     bool ok = impl_->feed_call("browse", extra, id, page);
+    page->continuation = page->playlist_continuation; // surround-test: not the suggested playlists
     if (!ok) page->error = impl_->error;
     return ok;
 }
@@ -2094,6 +2208,9 @@ bool InnerTube::player_variants(const std::string &video_id, std::vector<VideoIn
     bool agree = true;
     int gates = 0;
     impl_->blocked = false;
+    // surround-test: only a session kept from before can be a worn out one
+    bool renewable = !impl_->visitor_data.empty() || !shared_visitor().empty();
+    impl_->ensure_visitor();
 
     // vi-ytm: the client that answered last time goes first (first_answer mode)
     static std::atomic<int> preferred{-1};
@@ -2106,6 +2223,14 @@ bool InnerTube::player_variants(const std::string &video_id, std::vector<VideoIn
         const int at = (start + step) % kClients;
         const Client &client = kPlayerClients[at];
         Impl::Attempt attempt = impl_->post_once("player", impl_->player_extra(video_id), client);
+        if (renewable && attempt.http_ok && attempt.body.find("not a bot") != std::string::npos)
+        {
+            renewable = false; // once per song
+            impl_->drop_visitor();
+            impl_->ensure_visitor();
+            if (!impl_->visitor_data.empty())
+                attempt = impl_->post_once("player", impl_->player_extra(video_id), client);
+        }
 
         int itag = 0;
         std::string reason;
@@ -2163,6 +2288,7 @@ bool InnerTube::player_variants(const std::string &video_id, std::vector<VideoIn
         if (reason.find("not a bot") != std::string::npos && ++gates == 2 && out->empty())
         {
             impl_->blocked = true;
+            impl_->drop_visitor(); // the next try starts clean
             break;
         }
     }

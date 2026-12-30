@@ -103,6 +103,8 @@ Un mod que convierta las canciones estereo de gta 6 en la ps5 a 5.1, en lugar de
 - [ ] App 0.8.2: ver v0.8.2 arriba en la pantalla, abrir la playlist de YouTube Music y confirmar que carga los 100 temas sin crashear
 - [ ] App 0.8.2: si crashea, avisar con la consola encendida (los registros se leen por la red)
 - [ ] Decidir si la app permite iniciar sesion en YouTube (codigo en el celular) para cuando frena la conexion
+- [ ] App 0.8.3: borrar la carpeta PPSA99515 vieja, copiar la nueva y ver v0.8.3 arriba en la pantalla
+- [ ] App 0.8.3: probar una cancion de YouTube y la playlist completa (122 temas), y dejar pasar varios temas seguidos
 
 ## Completadas
 
